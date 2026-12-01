@@ -132,6 +132,7 @@ INCL := \
     -Isrc/tree   \
     -Isrc/sph    \
     -Isrc/render \
+    -Isrc/layers \
     -Isrc/parallel
 
 ALL_INCL := $(INCL) \

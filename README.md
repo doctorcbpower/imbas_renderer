@@ -279,6 +279,34 @@ ffmpeg -framerate 24 -i frames.%04d.png -c:v libx264 -pix_fmt yuv420p rotation.m
 
 ---
 
+## Layers mode (physical quantities)
+
+`-layers out.hdf5` skips the colour pipeline and writes, for each selected particle type, the projected mass surface density and a second mass-weighted quantity: log10 temperature for gas, log10 local 3-D velocity dispersion for dark matter and stars. `tools/colour_layers.py` turns the grids into an image, so colours can be tuned without rendering again.
+
+```bash
+./imbas_renderer -isHDF5 -dark_matter -units 0 \
+    -xc 28.4696 -yc 23.8995 -zc 23.3801 -lbox 0.2106 \
+    -image_size 3840,2160 -spin 72 -tilt 21 -layer_ngb 24 \
+    -input snap_062 -layers halo.hdf5
+
+python3 tools/colour_layers.py halo.hdf5 --supersample 2 \
+    --style density --density-range 4.4 7.9 -o halo.png
+```
+
+| Flag | Description |
+|------|-------------|
+| `-layers <file>` | Output grid file; enables the mode |
+| `-image_size nx,ny` | Grid size (default 1920,1080); pixels are square and `-lbox` is the image width |
+| `-depth <val>` | Line-of-sight depth (default `lbox`) |
+| `-spin <deg>`, `-tilt <deg>` | Rotate about y, then about x |
+| `-layer_ngb <N>` | Neighbours for smoothing and dispersion (default 32 for stars, 64 otherwise); fewer is sharper and noisier |
+
+The kernel support radius for gas is 2.5 cell radii when `Density` is present, otherwise it comes from the SWIFT smoothing length or the 32nd neighbour. Other types use the distance to the N-th neighbour. These follow the [temet](https://github.com/dnelson/temet) conventions. No `-DKERNEL_SMOOTHING` build is needed.
+
+Limits: HDF5 only, one snapshot (no time interpolation), one MPI task (OpenMP is used), and velocities are assumed to follow the Gadget/Arepo convention. Stars are projected by mass: there are no photometric bands. `colour_layers.py` needs numpy, h5py and matplotlib.
+
+---
+
 ## Source file overview
 
 | File | Purpose |
@@ -301,6 +329,7 @@ ffmpeg -framerate 24 -i frames.%04d.png -c:v libx264 -pix_fmt yuv420p rotation.m
 | `walk_tree.c` | Octree traversal functions |
 | `split_across_tasks.c` | MPI x-slab decomposition |
 | `header.c` | Global state definitions (ThisTask, NTask, slab boundaries) |
+| `layers.c` | Layers mode: physical-quantity grids with per-type adaptive smoothing |
 | `write_to_ppm.c` | PNG output with colormap, opacity, and background compositing |
 
 ### Header files

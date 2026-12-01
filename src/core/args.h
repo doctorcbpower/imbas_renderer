@@ -90,6 +90,13 @@ typedef struct {
     /* ----- 3-D grid ----- */
     int ngrid_z;                /* -ngrid_z N */
 
+    /* ----- Layers mode (see src/layers/layers.h) ----- */
+    char   layers_file[512];    /* -layers <out.hdf5>; enables the mode     */
+    int    image_nx, image_ny;  /* -image_size nx,ny                        */
+    double depth;               /* -depth: line-of-sight depth (0 = lbox)   */
+    float  spin, tilt;          /* -spin, -tilt: degrees about y, then x    */
+    int    layer_ngb;           /* -layer_ngb N (0 = default per type)      */
+
 } cli_args_t;
 
 /* ------------------------------------------------------------------ */

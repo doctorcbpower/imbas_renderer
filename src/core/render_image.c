@@ -17,6 +17,7 @@
 #include "load_particles.h"
 #include "compute_smoothing.h"
 #include "postprocess.h"
+#include "layers.h"
 
 #ifndef IMAGE_DIMENSIONX
 #define IMAGE_DIMENSIONX 768
@@ -117,6 +118,13 @@ static void print_usage(const char *prog)
         "  [-sph_eta <val>]        h = eta*dist_Nth_ngb (default 1.2)\n"
         "  [-sph_cache <file>]     Cache smoothing lengths to file\n"
         "  [-fast_smooth]          O(N) grid h estimator vs exact KNN\n"
+        "\n"
+        "Layers mode (physical grids for tools/colour_layers.py):\n"
+        "  [-layers <out.hdf5>]    Write mass and temperature/dispersion grids\n"
+        "  [-image_size nx,ny]     Grid size (default 1920,1080); -lbox is the width\n"
+        "  [-depth <val>]          Line-of-sight depth (default lbox)\n"
+        "  [-spin <deg>] [-tilt <deg>]  View rotation about y, then x\n"
+        "  [-layer_ngb <N>]        Neighbours (default 32 stars, 64 others)\n"
         "\n"
         "3-D grid:\n"
         "  [-ngrid_z <N>]          Depth of 3-D density grid (default min(width,256))\n",
@@ -238,6 +246,15 @@ int main(int argc, char *argv[])
         load_yaml_config(cfg.config_path, &cfg);   /* YAML baseline */
     /* Parse command line arguments, if any have been passed in */
     parse_args(argc, argv, &cfg);                  /* CLI wins      */
+
+    /* Layers mode writes physical grids and exits */
+    if (cfg.layers_file[0]) {
+        int status = render_layers(&cfg);
+#ifdef ENABLE_MPI
+        MPI_Finalize();
+#endif
+        return status;
+    }
 
     /* Load snapshot header */
     struct sim_info header;

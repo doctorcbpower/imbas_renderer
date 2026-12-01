@@ -162,6 +162,18 @@ static int apply_kv(cli_args_t *args, const char *key, const char *val)
     /* ---- 3-D grid ---- */
     else if (strcmp(key, "ngrid_z") == 0) args->ngrid_z = atoi(val);
 
+    /* ---- Layers mode ---- */
+    else if (strcmp(key, "layers") == 0)
+        snprintf(args->layers_file, sizeof(args->layers_file), "%s", val);
+    else if (strcmp(key, "image_size") == 0) {
+        if (sscanf(val, "%d,%d", &args->image_nx, &args->image_ny) != 2)
+            fprintf(stderr, "config: image_size expects \"nx,ny\"\n");
+    }
+    else if (strcmp(key, "depth") == 0)     args->depth     = atof(val);
+    else if (strcmp(key, "spin") == 0)      args->spin      = (float)atof(val);
+    else if (strcmp(key, "tilt") == 0)      args->tilt      = (float)atof(val);
+    else if (strcmp(key, "layer_ngb") == 0) args->layer_ngb = atoi(val);
+
     else {
         fprintf(stderr, "config: unknown key '%s' — ignored\n", key);
         return -1;

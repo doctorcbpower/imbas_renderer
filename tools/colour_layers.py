@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Colour the grids written by `imbas_renderer -layers` into a PNG.
+
+Two styles:
+
+  density    one colormap over log10 surface density
+  composite  hue from the mass-weighted quantity (log10 velocity dispersion,
+             or log10 temperature for gas), brightness from log10 surface
+             density
+
+Surface densities are physical Msun/kpc^2 when the grid file carries the
+snapshot units, otherwise code units.  Pass fixed --density-range and
+--q-range values to give several images the same scale; without them
+percentiles of this image are used, and printed.
+
+Needs numpy, h5py and matplotlib.
+"""
+
+import argparse
+import sys
+
+import h5py
+import numpy as np
+from matplotlib import colormaps
+from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.image import imsave
+
+MSUN_G = 1.989e33
+KPC_CM = 3.085678e21
+
+# Hue map for the composite style.  Every colour is bright, so that brightness
+# comes from the surface density alone: a map with a dark end would turn cold
+# structures such as subhaloes into holes.
+HUES = LinearSegmentedColormap.from_list("hues", [
+    (0.22, 0.36, 1.00),     # low:  blue
+    (0.20, 0.72, 1.00),
+    (0.55, 0.92, 0.92),
+    (1.00, 0.86, 0.55),
+    (1.00, 0.58, 0.25),
+    (1.00, 0.32, 0.22),     # high: red
+])
+
+
+def surface_density_factor(attrs):
+    """Factor from code mass per code length^2 to physical Msun/kpc^2."""
+    h = float(attrs["HubbleParam"])
+    a = float(attrs["Time"])
+    length = float(attrs["UnitLength_in_cm"])
+    mass = float(attrs["UnitMass_in_g"])
+    if h <= 0 or length <= 0 or mass <= 0:
+        return 1.0, "code units"
+    msun = mass / MSUN_G / h
+    kpc = length / KPC_CM * a / h
+    return msun / kpc**2, "Msun/kpc^2"
+
+
+def downsample(grid, n):
+    """Average n x n blocks (linear quantities only)."""
+    if n == 1:
+        return grid
+    ny, nx = (grid.shape[0] // n) * n, (grid.shape[1] // n) * n
+    g = grid[:ny, :nx]
+    return g.reshape(ny // n, n, nx // n, n).mean(axis=(1, 3))
+
+
+def stretch(values, limits):
+    lo, hi = limits
+    return np.clip((values - lo) / (hi - lo), 0.0, 1.0)
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("grids", help="HDF5 file written with -layers")
+    ap.add_argument("-o", "--output", required=True, help="output PNG")
+    ap.add_argument("--layer", default="dm", help="gas, dm, stars, ... (default dm)")
+    ap.add_argument("--style", choices=("density", "composite"), default="composite")
+    ap.add_argument("--density-range", nargs=2, type=float, metavar=("LO", "HI"),
+                    help="log10 surface density limits")
+    ap.add_argument("--q-range", nargs=2, type=float, metavar=("LO", "HI"),
+                    help="log10 quantity limits (composite style)")
+    ap.add_argument("--cmap", help="matplotlib colormap (default magma for "
+                    "density, a built-in all-bright map for composite)")
+    ap.add_argument("--gamma", type=float, default=1.3,
+                    help="brightness exponent in composite style (default 1.3)")
+    ap.add_argument("--supersample", type=int, default=1,
+                    help="average NxN grid cells into each pixel")
+    args = ap.parse_args()
+
+    with h5py.File(args.grids, "r") as f:
+        if args.layer not in f:
+            sys.exit(f"no layer '{args.layer}' in {args.grids}; "
+                     f"available: {', '.join(f.keys())}")
+        mass = f[args.layer]["mass"][:].astype(np.float64)
+        mass_q = f[args.layer]["mass_q"][:].astype(np.float64)
+        quantity = f[args.layer].attrs["quantity"]
+        if isinstance(quantity, bytes):
+            quantity = quantity.decode()
+        factor, unit = surface_density_factor(f.attrs)
+
+    n = max(args.supersample, 1)
+    mass = downsample(mass, n)
+    mass_q = downsample(mass_q, n)
+
+    filled = mass > 0
+    if not filled.any():
+        sys.exit("the layer is empty")
+
+    log_sigma = np.full(mass.shape, -np.inf)
+    log_sigma[filled] = np.log10(mass[filled] * factor)
+    d_range = args.density_range or np.percentile(log_sigma[filled], [2.0, 99.98])
+    print(f"log10 surface density [{unit}]: {d_range[0]:.3f} {d_range[1]:.3f}")
+    level = stretch(np.where(filled, log_sigma, d_range[0]), d_range)
+
+    if args.style == "density":
+        rgb = colormaps[args.cmap or "magma"](level)[..., :3]
+    else:
+        if quantity == "none":
+            sys.exit("this layer has no second quantity; use --style density")
+        q = np.zeros(mass.shape)
+        q[filled] = mass_q[filled] / mass[filled]
+        if args.q_range:
+            q_range = args.q_range
+        else:
+            # weight the percentiles by mass so empty outskirts do not set them
+            order = np.argsort(q[filled])
+            cum = np.cumsum(mass[filled][order])
+            q_range = np.interp([0.02, 0.995], cum / cum[-1], q[filled][order])
+        print(f"{quantity}: {q_range[0]:.3f} {q_range[1]:.3f}")
+        cmap = colormaps[args.cmap] if args.cmap else HUES
+        hue = cmap(stretch(q, q_range))[..., :3]
+        rgb = hue * (level ** args.gamma)[..., None]
+        # let the densest cores run towards white
+        core = np.clip((level - 0.82) / 0.18, 0.0, 1.0)[..., None] ** 2
+        rgb = rgb + core * (1.0 - rgb)
+
+    # dither before 8-bit quantisation to avoid banding in smooth gradients
+    noise = np.random.default_rng(1).uniform(-0.5, 0.5, rgb.shape) / 255.0
+    noise[~filled] = 0.0
+    imsave(args.output, np.clip(rgb + noise, 0.0, 1.0))
+    print(f"wrote {args.output} ({rgb.shape[1]} x {rgb.shape[0]})")
+
+
+if __name__ == "__main__":
+    main()
