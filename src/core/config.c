@@ -111,30 +111,19 @@ static int apply_kv(cli_args_t *args, const char *key, const char *val)
 
     /* ---- Particle type ---- */
     else if (strcmp(key, "all_types") == 0) {
-        if (yaml_bool(val)) args->ptype_mask = -1;
+        if (yaml_bool(val)) { args->ptype_mask = -1; args->ptype_explicit = 1; }
     }
     else if (strcmp(key, "gas") == 0) {
-        if (yaml_bool(val)) {
-            if (args->ptype_mask == (1 << 1)) args->ptype_mask = 0;
-            args->ptype_mask |= (1 << 0);
-        }
+        if (yaml_bool(val)) select_ptype(args, 0);
     }
     else if (strcmp(key, "dark_matter") == 0) {
-        if (yaml_bool(val)) args->ptype_mask |= (1 << 1);
+        if (yaml_bool(val)) select_ptype(args, 1);
     }
     else if (strcmp(key, "stars") == 0) {
-        if (yaml_bool(val)) {
-            if (args->ptype_mask == (1 << 1)) args->ptype_mask = 0;
-            args->ptype_mask |= (1 << 4);
-        }
+        if (yaml_bool(val)) select_ptype(args, 4);
     }
-    else if (strcmp(key, "ptype") == 0) {
-        int t = atoi(val);
-        if (t >= 0 && t < (int)(sizeof(int) * 8)) {
-            if (args->ptype_mask == (1 << 1)) args->ptype_mask = 0;
-            args->ptype_mask |= (1 << t);
-        }
-    }
+    else if (strcmp(key, "ptype") == 0)
+        select_ptype(args, atoi(val));
 
     /* ---- Scene preset ---- */
     else if (strcmp(key, "scene") == 0)

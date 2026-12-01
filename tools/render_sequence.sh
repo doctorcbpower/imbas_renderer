@@ -232,7 +232,7 @@ else
 
     if [[ $DRY_RUN -eq 0 ]]; then
         # Capture stdout; imbas_renderer prints the locked levels as:
-        #   "Levels locked (pre-inpaint): vmin=X.XXX vmax=X.XXX"
+        #   "Levels locked: vmin=X.XXX vmax=X.XXX"
         PROBE_LOG="${PROBE_TMPDIR}/probe.log"
         eval "$PROBE_CMD" 2>&1 | tee "$PROBE_LOG"
 

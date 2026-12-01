@@ -12,7 +12,8 @@
  *
  * The selection is done in-place: kept particles are compacted to the
  * front of the x/y/z/ptype arrays.  *NumPartKeep is set to the number
- * of particles that passed.
+ * of particles that passed.  Kept positions are the periodic image nearest
+ * the view centre, so they may lie outside [0, BoxSize).
  */
 void select_particles(float *x, float *y, float *z, int *ptype,
                       double BoxSize, long long NumPart,
@@ -41,10 +42,11 @@ void select_particles(float *x, float *y, float *z, int *ptype,
         dx[1] = y[i] - yc;
         dx[2] = z[i] - zc;
 
-        /* Apply periodic wrap */
+        /* Apply periodic wrap to both the separation and the position */
+        float pos[3] = {x[i], y[i], z[i]};
         for (j = 0; j < 3; j++) {
-            if (dx[j] >  0.5 * BoxSize) dx[j] -= BoxSize;
-            if (dx[j] < -0.5 * BoxSize) dx[j] += BoxSize;
+            if (dx[j] >  0.5 * BoxSize) { dx[j] -= BoxSize; pos[j] -= BoxSize; }
+            if (dx[j] < -0.5 * BoxSize) { dx[j] += BoxSize; pos[j] += BoxSize; }
         }
 
         /* Keep only particles inside the view cube */
@@ -53,9 +55,9 @@ void select_particles(float *x, float *y, float *z, int *ptype,
         iz = (int)(2.0f * dx[2] / lbox);
 
         if (ix == 0 && iy == 0 && iz == 0) {
-            x    [*NumPartKeep] = x    [i];
-            y    [*NumPartKeep] = y    [i];
-            z    [*NumPartKeep] = z    [i];
+            x    [*NumPartKeep] = pos[0];
+            y    [*NumPartKeep] = pos[1];
+            z    [*NumPartKeep] = pos[2];
             ptype[*NumPartKeep] = ptype[i];
             (*NumPartKeep)++;
         }

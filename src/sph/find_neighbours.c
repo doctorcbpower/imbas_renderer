@@ -146,8 +146,8 @@ static void fast_smoothing_lengths_internal(
      * Density threshold: skip particles whose local rho is below MIN_RHO_FRAC
      * times the mean density.  These are isolated particles in near-empty voids
      * with fewer than ~MIN_RHO_FRAC * num_ngb effective neighbours.
-     * Setting h=0 on them causes the deposit to skip them; the zero-hole
-     * inpainting in render_image.c fills those regions from their neighbours.
+     * Setting h=0 on them causes the deposit to skip them, leaving their
+     * pixels empty unless other kernels cover them.
      *
      * This eliminates the isolated-dot and X-pattern artefacts cleanly:
      * - No over-tight kernels on sparse particles (dot artefacts)
@@ -182,7 +182,7 @@ static void fast_smoothing_lengths_internal(
         }
 
         if (rho_i < rho_threshold) {
-            smoothing_length[i] = 0.0f;  /* too sparse — skip, let inpainting fill */
+            smoothing_length[i] = 0.0f;  /* too sparse — skip */
             n_skipped++;
         } else {
             float h = eta * prefac / cbrtf(rho_i);

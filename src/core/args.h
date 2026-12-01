@@ -71,6 +71,7 @@ typedef struct {
 
     /* ----- Particle selection ----- */
     int ptype_mask;             /* -ptype / -gas / -dark_matter / -stars / -all_types */
+    int ptype_explicit;         /* set once any type has been requested */
 
     /* ----- Colour / opacity ----- */
     render_config_t rcfg;       /* -colormap, -opacity_*, -vmin/vmax, -scene, … */
@@ -98,6 +99,10 @@ typedef struct {
 void cli_args_default(cli_args_t *args);
 int  parse_args(int argc, char *argv[], cli_args_t *args);
 void apply_scene_preset(cli_args_t *args, const char *scene);
+
+/* Add particle type `type` to the selection.  The first explicit request
+ * replaces the default; later ones accumulate, in any order. */
+void select_ptype(cli_args_t *args, int type);
 
 /* ------------------------------------------------------------------ */
 /* Mode predicates                                                      */

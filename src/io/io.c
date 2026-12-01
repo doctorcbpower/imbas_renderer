@@ -70,13 +70,8 @@ void check_input_filenames(char *filename, char *buffer, int isHDF5,
 /* SWIFT = 7, custom = anything).                                       */
 /* ------------------------------------------------------------------ */
 
-static int rank_g;
-static hsize_t dims_g[2], count_g[2], start_g[2];
-
 static hid_t hdf5_file, hdf5_headergrp, hdf5_grp;
 static hid_t hdf5_attribute;
-static hid_t hdf5_datatype, hdf5_dataset;
-static hid_t hdf5_dataspace_in_file, hdf5_dataspace_in_memory;
 static hid_t hdf5_status;
 
 /*
@@ -287,26 +282,99 @@ void read_gadget_binary_header(const char *filename, struct sim_info *header,
 /* Iterates over all /PartTypeN groups that actually exist in the file, */
 /* so it naturally handles any number of types.                         */
 /* ------------------------------------------------------------------ */
-void read_particles_from_hdf5(const char *temp, float *x, float *y, float *z,
-                              unsigned long long *partid,
-                              int *ptype, int NumFiles,
-                              long long *NThisTask)
+
+/*
+ * Read rows [start, start+count) of an ntot x 3 dataset into three arrays.
+ * Returns 0 on success, -1 if the dataset is missing or cannot be read.
+ */
+static int read_vector3(hid_t grp, const char *name, hsize_t ntot,
+                        hsize_t start, hsize_t count,
+                        float *a, float *b, float *c)
 {
-    int i, j, k, nfile;
-    char filename[256], groupname[64];
-    float *dummy;
-    unsigned long long *int_dummy;
-    
+    if (H5Lexists(grp, name, H5P_DEFAULT) <= 0) return -1;
+
+    hsize_t dims[2]   = {ntot, 3};
+    hsize_t sel[2]    = {count, 3};
+    hsize_t offset[2] = {start, 0};
+
+    float *buf = (float *)malloc(3 * sizeof(float) * (count > 0 ? count : 1));
+    if (!buf) return -1;
+
+    hid_t dataset = H5Dopen(grp, name);
+    hid_t infile  = H5Screate_simple(2, dims, NULL);
+    hid_t inmem   = H5Screate_simple(2, sel,  NULL);
+    H5Sselect_hyperslab(infile, H5S_SELECT_SET, offset, NULL, sel, NULL);
+
+    herr_t status = H5Dread(dataset, H5T_NATIVE_FLOAT, inmem, infile,
+                            H5P_DEFAULT, buf);
+
+    for (hsize_t j = 0; status >= 0 && j < count; j++) {
+        a[j] = buf[3*j];
+        b[j] = buf[3*j + 1];
+        c[j] = buf[3*j + 2];
+    }
+
+    H5Sclose(inmem);
+    H5Sclose(infile);
+    H5Dclose(dataset);
+    free(buf);
+    return (status < 0) ? -1 : 0;
+}
+
+/* Read elements [start, start+count) of the ParticleIDs dataset. */
+static int read_ids(hid_t grp, hsize_t ntot, hsize_t start, hsize_t count,
+                    unsigned long long *ids)
+{
+    if (H5Lexists(grp, "ParticleIDs", H5P_DEFAULT) <= 0) return -1;
+
+    hid_t dataset = H5Dopen(grp, "ParticleIDs");
+    hid_t infile  = H5Screate_simple(1, &ntot,  NULL);
+    hid_t inmem   = H5Screate_simple(1, &count, NULL);
+    H5Sselect_hyperslab(infile, H5S_SELECT_SET, &start, NULL, &count, NULL);
+
+    herr_t status = H5Dread(dataset, H5T_NATIVE_ULLONG, inmem, infile,
+                            H5P_DEFAULT, ids);
+
+    H5Sclose(inmem);
+    H5Sclose(infile);
+    H5Dclose(dataset);
+    return (status < 0) ? -1 : 0;
+}
+
+/*
+ * Append particles to the output arrays, starting at *NThisTask.
+ *
+ *   vx,vy,vz     NULL to skip velocities
+ *   partid       NULL to skip ParticleIDs
+ *   split_tasks  non-zero: each MPI task reads its own share;
+ *                zero: every task reads the whole snapshot
+ *
+ * Returns 0 on success, -1 if a requested dataset could not be read.
+ */
+int read_particles_from_hdf5(const char *temp, float *x, float *y, float *z,
+                             float *vx, float *vy, float *vz,
+                             unsigned long long *partid,
+                             int *ptype, int NumFiles, int split_tasks,
+                             long long *NThisTask)
+{
+    int i, nfile;
+    char filename[1024], groupname[64];
+
     /* Per-file npart: size up to MAX_TYPE_PROBE */
     int tmp_npart[MAX_TYPE_PROBE];
 
     for (nfile = 0; nfile < NumFiles; nfile++) {
         if (NumFiles > 1)
-            sprintf(filename, "%s.%d.hdf5", temp, nfile);
+            snprintf(filename, sizeof(filename), "%s.%d.hdf5", temp, nfile);
         else
-            sprintf(filename, "%s.hdf5", temp);
+            snprintf(filename, sizeof(filename), "%s.hdf5", temp);
 
         hdf5_file = H5Fopen(filename, H5F_ACC_RDONLY, H5P_DEFAULT);
+        if (hdf5_file < 0) {
+            fprintf(stderr, "read_particles_from_hdf5: cannot open '%s'\n",
+                    filename);
+            return -1;
+        }
 
         /* Read NumPart_ThisFile to know how many particles of each type */
         hdf5_headergrp = H5Gopen(hdf5_file, "/Header");
@@ -327,107 +395,44 @@ void read_particles_from_hdf5(const char *temp, float *x, float *y, float *z,
         for (i = 0; i < num_types_in_file; i++) {
             if (tmp_npart[i] <= 0) continue;
 
-            long long base_nthistask = *NThisTask;
-
-            hsize_t start = (tmp_npart[i] * ThisTask) / NTask;
-            hsize_t end   = (tmp_npart[i] * (ThisTask + 1)) / NTask;
-            hsize_t per_task = end - start;
+            long long base = *NThisTask;
+            hsize_t ntot   = (hsize_t)tmp_npart[i];
+            hsize_t start  = split_tasks ? (ntot * ThisTask) / NTask : 0;
+            hsize_t end    = split_tasks ? (ntot * (ThisTask + 1)) / NTask : ntot;
+            hsize_t count  = end - start;
 
             sprintf(groupname, "/PartType%d", i);
             if (H5Lexists(hdf5_file, groupname, H5P_DEFAULT) <= 0) continue;
 
-            hdf5_grp     = H5Gopen(hdf5_file, groupname);
-            
-            // First read in Coordinates
-            hdf5_dataset = H5Dopen(hdf5_grp, "Coordinates");
-            hdf5_datatype = H5Tcopy(H5T_NATIVE_FLOAT);
+            hdf5_grp = H5Gopen(hdf5_file, groupname);
 
-            rank_g    = 2;
-            dims_g[1] = 3;
-            dims_g[0] = tmp_npart[i];
-            hdf5_dataspace_in_file = H5Screate_simple(rank_g, dims_g, NULL);
+            int failed = read_vector3(hdf5_grp, "Coordinates", ntot, start,
+                                      count, x + base, y + base, z + base);
+            if (!failed && vx)
+                failed = read_vector3(hdf5_grp, "Velocities", ntot, start,
+                                      count, vx + base, vy + base, vz + base);
+            if (!failed && partid)
+                failed = read_ids(hdf5_grp, ntot, start, count, partid + base);
 
-            dims_g[0] = per_task;
-            hdf5_dataspace_in_memory = H5Screate_simple(rank_g, dims_g, NULL);
-
-            start_g[0] = start;
-            start_g[1] = 0;
-            count_g[0] = per_task;
-            count_g[1] = 3;
-
-            hdf5_status = H5Sselect_hyperslab(hdf5_dataspace_in_file,
-                                               H5S_SELECT_SET,
-                                               start_g, NULL, count_g, NULL);
-
-            dummy = (float *)malloc(3 * sizeof(float) * per_task);
-            hdf5_status = H5Dread(hdf5_dataset, hdf5_datatype,
-                                   hdf5_dataspace_in_memory,
-                                   hdf5_dataspace_in_file,
-                                   H5P_DEFAULT, dummy);
-
-            k = 0;
-            for (j = 0; j < (int)per_task; j++) {
-                x[base_nthistask + j] = dummy[k];
-                y[base_nthistask + j] = dummy[k + 1];
-                z[base_nthistask + j] = dummy[k + 2];
-                ptype[base_nthistask + j] = i;
-                k += 3;
-            }
-            free(dummy);
-
-            hdf5_status = H5Sclose(hdf5_dataspace_in_memory);
-            hdf5_status = H5Sclose(hdf5_dataspace_in_file);
-            hdf5_status = H5Tclose(hdf5_datatype);
-            hdf5_status = H5Dclose(hdf5_dataset);
-           
-            if (partid != NULL) {
-                // And then the ParticleIDs
-                hdf5_dataset = H5Dopen(hdf5_grp, "ParticleIDs");
-                hdf5_datatype = H5Tcopy(H5T_NATIVE_ULLONG);
-                
-                rank_g    = 1;
-                dims_g[1] = 1;
-                dims_g[0] = tmp_npart[i];
-                hdf5_dataspace_in_file = H5Screate_simple(rank_g, dims_g, NULL);
-                
-                dims_g[0] = per_task;
-                hdf5_dataspace_in_memory = H5Screate_simple(rank_g, dims_g, NULL);
-                
-                start_g[0] = start;
-                start_g[1] = 0;
-                count_g[0] = per_task;
-                count_g[1] = 1;
-                
-                hdf5_status = H5Sselect_hyperslab(hdf5_dataspace_in_file,
-                                                  H5S_SELECT_SET,
-                                                  start_g, NULL, count_g, NULL);
-                
-                int_dummy = malloc(sizeof(unsigned long long) * per_task);
-                
-                hdf5_status = H5Dread(hdf5_dataset, hdf5_datatype,
-                                      hdf5_dataspace_in_memory,
-                                      hdf5_dataspace_in_file,
-                                      H5P_DEFAULT, int_dummy);
-                
-                for (j = 0; j < (int)per_task; j++)
-                    partid[base_nthistask + j] = int_dummy[j];
-                
-                free(int_dummy);
-                
-                hdf5_status = H5Sclose(hdf5_dataspace_in_memory);
-                hdf5_status = H5Sclose(hdf5_dataspace_in_file);
-                hdf5_status = H5Tclose(hdf5_datatype);
-                hdf5_status = H5Dclose(hdf5_dataset);
-            }
-                            
             hdf5_status = H5Gclose(hdf5_grp);
-            
-            *NThisTask+=per_task;
+
+            if (failed) {
+                fprintf(stderr, "read_particles_from_hdf5: failed to read "
+                        "%s in '%s'\n", groupname, filename);
+                H5Fclose(hdf5_file);
+                return -1;
+            }
+
+            for (hsize_t j = 0; j < count; j++)
+                ptype[base + j] = i;
+
+            *NThisTask += count;
         }
         hdf5_status = H5Fclose(hdf5_file);
     }
 
     fflush(stdout);
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */

@@ -16,7 +16,13 @@ ENABLE_OPENMP ?= 1
 ENABLE_MPI    ?= 0
 
 # -------- Compiler --------
-CC ?= gcc-15
+# make predefines CC=cc, so test where it came from.  On macOS cc is Apple
+# clang, which lacks -fopenmp: default to Homebrew gcc there.
+ifeq ($(origin CC),default)
+    ifneq ($(filter $(SYSTEM),MacBook MacPro),)
+        CC := gcc-15
+    endif
+endif
 
 # -------- Target binary --------
 BIN := imbas_renderer
@@ -45,6 +51,10 @@ endif
 ifeq ($(ENABLE_MPI),1)
     CC := mpicc
     OPT += -DENABLE_MPI
+    # Homebrew's mpicc wraps Apple clang, which rejects -fopenmp: use gcc
+    ifneq ($(filter $(SYSTEM),MacBook MacPro),)
+        export OMPI_CC ?= gcc-15
+    endif
 endif
 
 # -------- Hybrid MPI + OpenMP notes --------
@@ -140,23 +150,23 @@ OBJS := $(patsubst $(SRC_DIR)/%.c, $(BUILD_DIR)/%.o, $(SRCS))
 CFLAGS += $(OPT)
 DEPS := $(OBJS:.o=.d)
 
-# -------- Dependency include --------
-# Include generated dependency files if they exist
--include $(DEPS)
-
 # -------- Build rules --------
 all: $(BIN)
 
 $(BIN): $(OBJS)
-	$(CC) -o $@ $^ \
+	$(CC) $(LDFLAGS) -o $@ $^ \
 	    -L$(HDF5_LIBS) $(HDF5_OPTS) \
 	    -L$(PNG_LIBS)  $(PNG_OPTS)  \
 	    $(if $(YAML_LIBS),-L$(YAML_LIBS)) $(YAML_OPTS) \
-	    -lm
+	    $(LDLIBS)
 
 $(BUILD_DIR)/%.o: $(SRC_DIR)/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(ALL_INCL) -MMD -MP -c $< -o $@
+
+# -------- Dependency include --------
+# Must follow the first rule, or a dependency file supplies the default goal
+-include $(DEPS)
 
 # -------- Utilities --------
 clean:

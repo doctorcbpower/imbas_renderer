@@ -125,6 +125,81 @@ static void print_usage(const char *prog)
 }
 
 /* ------------------------------------------------------------------ */
+/* One frame's particle data                                            */
+/* ------------------------------------------------------------------ */
+typedef struct {
+    float *x, *y, *z;           /* selected particle positions           */
+    int   *ptype;
+    float *rx, *ry, *rz;        /* working copies for per-frame rotation */
+    float *smoothing_length;    /* NULL in CIC mode                      */
+    long long n;                /* particles held by this task           */
+} frame_t;
+
+static void frame_free(frame_t *f)
+{
+    free(f->x);  free(f->y);  free(f->z);  free(f->ptype);
+    free(f->rx); free(f->ry); free(f->rz);
+    free(f->smoothing_length);
+    memset(f, 0, sizeof(*f));
+}
+
+/*
+ * Load (or interpolate) the particles, cut out the view volume, distribute
+ * across MPI tasks and compute smoothing lengths.  Everything in `f` is built
+ * afresh, so the arrays always match each other.  Returns 0 on success.
+ */
+static int frame_load(frame_t *f, const cli_args_t *cfg,
+                      const struct sim_info *header, const char *filename)
+{
+    long long n_read = 0;
+    int status;
+
+    if (hermite3_mode(cfg))
+        status = load_particles_hermite3(cfg, header, &f->x, &f->y, &f->z,
+                                         &f->ptype, &n_read);
+    else if (hermite_mode(cfg))
+        status = load_particles_hermite(cfg, header, &f->x, &f->y, &f->z,
+                                        &f->ptype, &n_read);
+    else
+        status = load_particles(cfg, header, filename, &f->x, &f->y, &f->z,
+                                &f->ptype, &n_read);
+    if (status != 0) return -1;
+
+    select_particles(f->x, f->y, f->z, f->ptype, header->BoxSize, n_read,
+                     cfg->xcen, cfg->ycen, cfg->zcen, cfg->lbox,
+                     cfg->ptype_mask, &f->n);
+
+#ifdef ENABLE_MPI
+    split_across_tasks_as_slabs(f->x, f->y, f->z, &f->n,
+                                cfg->xcen, cfg->ycen, cfg->zcen,
+                                (float)cfg->lbox, (float)header->BoxSize);
+    MPI_Barrier(MPI_COMM_WORLD);
+#endif
+
+    size_t bytes = (size_t)(f->n > 0 ? f->n : 1) * sizeof(float);
+    f->rx = (float *)malloc(bytes);
+    f->ry = (float *)malloc(bytes);
+    f->rz = (float *)malloc(bytes);
+    if (!f->rx || !f->ry || !f->rz) {
+        fprintf(stderr, "malloc failed for rotation buffers\n");
+        return -1;
+    }
+
+    if (f->n > 0) {
+        /* The cache records only the particle count and kernel settings, so
+         * it cannot be trusted once positions depend on the time. */
+        cli_args_t smooth_cfg = *cfg;
+        if (hermite_mode(cfg) || hermite3_mode(cfg) || cfg->interp_frac != 0.0f)
+            smooth_cfg.sph_cache[0] = '\0';
+
+        f->smoothing_length =
+            compute_smoothing_lengths(&smooth_cfg, f->x, f->y, f->z, f->n,
+                                      cfg->xcen, cfg->ycen, cfg->zcen);
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* main                                                                 */
 /* ------------------------------------------------------------------ */
 int main(int argc, char *argv[])
@@ -168,7 +243,6 @@ int main(int argc, char *argv[])
     struct sim_info header;
     memset(&header, 0, sizeof(header));
     long long NumPart      = 0;
-    long long NumPartRead  = 0;
     char      filename[256] = "";
     int       isDistributed = 0;
 
@@ -183,92 +257,13 @@ int main(int argc, char *argv[])
     /* Derive simulation-unit centre */
     double xc = cfg.xcen, yc = cfg.ycen, zc = cfg.zcen;
 
-    /* Load particles */
-    float *x = NULL, *y = NULL, *z = NULL;
-    int   *ptype = NULL;
-
-    if (hermite_mode(&cfg)) {
-        /*
-         * Two-snapshot Hermite interpolation.
-         * snap_a and snap_b are set in the YAML file.
-         * interp_frac is the parameter t in [0,1]:
-         *   t=0 → exact snapshot A positions
-         *   t=1 → exact snapshot B positions
-         *   0<t<1 → smooth cubic interpolation between them
-         *
-         * With -itmax N the render loop generates N evenly-spaced
-         * frames: t = 0, 1/(N-1), 2/(N-1), ..., 1.
-         * With -interp_frac f a single frame at t=f is produced.
-         */
-        if (load_particles_hermite(&cfg, &header,
-                                   &x, &y, &z, &ptype,
-                                   &NumPartRead) != 0) {
-#ifdef ENABLE_MPI
-            MPI_Finalize();
-#endif
-            return 1;
-        }
-    } else {
-        /* Single-snapshot path — behaviour unchanged */
-        if (load_particles(&cfg, &header, filename,
-                           &x, &y, &z, &ptype, &NumPartRead) != 0) {
-#ifdef ENABLE_MPI
-            MPI_Finalize();
-#endif
-            return 1;
-        }
-    }
-    
-//    if (load_particles(&cfg, &header, filename,
-//                       &x, &y, &z, &ptype, &NumPartRead) != 0) {
-//#ifdef ENABLE_MPI
-//        MPI_Finalize();
-//#endif
-//        return 1;
-//    }
-
-    /* Select volume and distribute across MPI tasks */
-    select_particles(x, y, z, ptype, header.BoxSize, NumPartRead,
-                     xc, yc, zc, cfg.lbox, cfg.ptype_mask, &NumPart);
-
-#ifdef ENABLE_MPI
-    split_across_tasks_as_slabs(x, y, z, &NumPart, xc, yc, zc,
-                                (float)cfg.lbox, (float)header.BoxSize);
-    MPI_Barrier(MPI_COMM_WORLD);
-#endif
-
-    if (NumPart == 0) {
-        if (ThisTask == 0)
-            fprintf(stdout, "Error: no particles selected (mask=0x%x)\n",
-                    (unsigned)cfg.ptype_mask);
-#ifdef ENABLE_MPI
-        MPI_Finalize();
-#endif
-        return 1;
-    }
-
-    if (ThisTask == 0) {
-        fprintf(stdout, "Plotting %lld particles (type mask 0x%x)...\n",
-                NumPart, (unsigned)cfg.ptype_mask);
-        fflush(stdout);
-    }
-
-    /* Smoothing lengths (SPH mode) or NULL (CIC mode) */
-    float *smoothing_length =
-        compute_smoothing_lengths(&cfg, x, y, z, NumPart, xc, yc, zc);
-
     /* ---- Allocate image buffers ---- */
     float *data        = (float *)calloc(IMAGE_DIMENSIONX * IMAGE_DIMENSIONY,
                                          sizeof(float));
     float *global_data = (float *)calloc(IMAGE_DIMENSIONX * IMAGE_DIMENSIONY,
                                          sizeof(float));
-
-    /* Working coordinate arrays for per-frame rotation */
-    float *rx = (float *)malloc(NumPart * sizeof(float));
-    float *ry = (float *)malloc(NumPart * sizeof(float));
-    float *rz = (float *)malloc(NumPart * sizeof(float));
-    if (!data || !global_data || !rx || !ry || !rz) {
-        fprintf(stderr, "malloc failed for image/rotation buffers\n");
+    if (!data || !global_data) {
+        fprintf(stderr, "malloc failed for image buffers\n");
         return 1;
     }
 
@@ -278,48 +273,52 @@ int main(int argc, char *argv[])
      *   -itmax N              N frames, fixed box
      *   -zoom  N              N frames, box shrinks by zoom_factor each iter
      *   -rot_dangle D         rotate D degrees per frame around rot_axis
+     *
+     * With interpolation snapshots and -itmax N > 1 the time parameter runs
+     * from t=0 at the first frame to t=1 at the last, and the particles are
+     * reloaded for every frame.  Otherwise they are loaded once, at
+     * cfg.interp_frac.
      */
     float BoundingBox = (float)cfg.lbox;
     int   n_frames    = (cfg.zoom > 0) ? cfg.zoom : cfg.itmax;
+    int   time_sweep  = (hermite_mode(&cfg) || hermite3_mode(&cfg))
+                        && cfg.itmax > 1;
     char  image_file[256] = "";
     clock_t tstart, tfinish;
+    frame_t frame;
+    memset(&frame, 0, sizeof(frame));
 
     for (int iter = 0; iter < n_frames; iter++) {
         memset(data,        0, IMAGE_DIMENSIONX * IMAGE_DIMENSIONY * sizeof(float));
         memset(global_data, 0, IMAGE_DIMENSIONX * IMAGE_DIMENSIONY * sizeof(float));
-        
-        /*
-         * For Hermite sequences driven by -itmax N:
-         * override interp_frac per frame inside the render loop.
-         *
-         * Add this at the TOP of the for (int iter = 0; ...) loop body,
-         * before the rotate_particles() call:
-         */
-        
-        /* Inside render loop, before rotate_particles(): */
-        if (hermite_mode(&cfg) && cfg.itmax > 1) {
-            /*
-             * Recompute interpolated positions for this frame.
-             * t advances uniformly from 0 at iter=0 to 1 at iter=itmax-1.
-             */
-            cfg.interp_frac = (cfg.itmax > 1)
-            ? (float)iter / (float)(cfg.itmax - 1)
-            : 0.0f;
-            
-            if (load_particles_hermite(&cfg, &header,
-                                       &x, &y, &z, &ptype,
-                                       &NumPartRead) != 0) {
-                fprintf(stderr, "Hermite load failed at frame %d\n", iter);
-                break;
+
+        if (iter == 0 || time_sweep) {
+            if (time_sweep)
+                cfg.interp_frac = (n_frames > 1)
+                                ? (float)iter / (float)(n_frames - 1)
+                                : 0.0f;
+            frame_free(&frame);
+            if (frame_load(&frame, &cfg, &header, filename) != 0) {
+                fprintf(stderr, "Particle load failed at frame %d\n", iter);
+#ifdef ENABLE_MPI
+                MPI_Abort(MPI_COMM_WORLD, 1);
+#endif
+                return 1;
             }
-            
-            /* Re-select view volume after reloading */
-            long long NP = NumPartRead;
-            select_particles(x, y, z, ptype, header.BoxSize, NP,
-                             xc, yc, zc, cfg.lbox, cfg.ptype_mask, &NumPart);
+            if (frame.n == 0 && !time_sweep && NTask == 1) {
+                fprintf(stdout, "Error: no particles selected (mask=0x%x)\n",
+                        (unsigned)cfg.ptype_mask);
+                return 1;
+            }
+            if (ThisTask == 0) {
+                fprintf(stdout, "Plotting %lld particles (type mask 0x%x)...\n",
+                        frame.n, (unsigned)cfg.ptype_mask);
+                fflush(stdout);
+            }
         }
 
-        rotate_particles(x, y, z, rx, ry, rz, NumPart,
+        rotate_particles(frame.x, frame.y, frame.z,
+                         frame.rx, frame.ry, frame.rz, frame.n,
                          xc, yc, zc, cfg.rot_axis, cfg.rot_dangle, iter);
 
         /* ngrid_z: cap at 256 to avoid enormous allocations at high res */
@@ -328,7 +327,8 @@ int main(int argc, char *argv[])
                               : (IMAGE_DIMENSIONX < 256 ? IMAGE_DIMENSIONX : 256);
 
         tstart = clock();
-        smooth_to_mesh(NumPart, smoothing_length, rx, ry, rz,
+        smooth_to_mesh(frame.n, frame.smoothing_length,
+                       frame.rx, frame.ry, frame.rz,
                        xc, yc, zc, BoundingBox,
                        (float)effective_ngrid_z,
                        IMAGE_DIMENSIONX, IMAGE_DIMENSIONY, data);
@@ -349,15 +349,11 @@ int main(int argc, char *argv[])
         if (ThisTask == 0) {
             int npix_g = IMAGE_DIMENSIONX * IMAGE_DIMENSIONY;
 
-            /*
-             * Lock levels before inpainting: auto-levels must be computed
-             * from pre-inpaint data so inpainted void pixels don't drag
-             * vmin down and corrupt the colour scale.
-             */
+            /* Optionally fix the colour levels from the first frame */
             if (cfg.rcfg.auto_levels && cfg.lock_levels && iter == 0) {
                 auto_levels_from_data(&cfg.rcfg, global_data, npix_g);
                 fprintf(stdout,
-                        "Levels locked (pre-inpaint): vmin=%.3f vmax=%.3f\n",
+                        "Levels locked: vmin=%.3f vmax=%.3f\n",
                         cfg.rcfg.vmin, cfg.rcfg.vmax);
                 fflush(stdout);
                 cfg.rcfg.auto_levels = 0;   /* freeze for subsequent frames */
@@ -384,10 +380,8 @@ int main(int argc, char *argv[])
     }
 
     /* Free up memory */
-    free(rx); free(ry); free(rz);
+    frame_free(&frame);
     free(data); free(global_data);
-    free(x); free(y); free(z); free(ptype);
-    if (smoothing_length) free(smoothing_length);
     sim_info_free(&header);
 
     fprintf(stdout, "Finished.\n");

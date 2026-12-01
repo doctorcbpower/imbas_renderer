@@ -38,6 +38,20 @@ void cli_args_default(cli_args_t *args)
 }
 
 /* ------------------------------------------------------------------ */
+/* Particle type selection (non-static so config.c can call it)        */
+/* ------------------------------------------------------------------ */
+
+void select_ptype(cli_args_t *args, int type)
+{
+    if (type < 0 || type >= (int)(sizeof(int) * 8)) return;
+    if (!args->ptype_explicit) {
+        args->ptype_mask     = 0;
+        args->ptype_explicit = 1;
+    }
+    args->ptype_mask |= (1 << type);
+}
+
+/* ------------------------------------------------------------------ */
 /* Scene preset (non-static so config.c can call it)                   */
 /* ------------------------------------------------------------------ */
 
@@ -138,25 +152,18 @@ int parse_args(int argc, char *argv[], cli_args_t *args)
         }
 
         /* ---- Particle type selection ---- */
-        else if (strcmp(argv[i], "-all_types") == 0)
-            args->ptype_mask = -1;
-        else if (strcmp(argv[i], "-gas") == 0) {
-            if (args->ptype_mask == (1 << 1)) args->ptype_mask = 0;
-            args->ptype_mask |= (1 << 0);
+        else if (strcmp(argv[i], "-all_types") == 0) {
+            args->ptype_mask     = -1;
+            args->ptype_explicit = 1;
         }
+        else if (strcmp(argv[i], "-gas") == 0)
+            select_ptype(args, 0);
         else if (strcmp(argv[i], "-dark_matter") == 0)
-            args->ptype_mask |= (1 << 1);
-        else if (strcmp(argv[i], "-stars") == 0) {
-            if (args->ptype_mask == (1 << 1)) args->ptype_mask = 0;
-            args->ptype_mask |= (1 << 4);
-        }
-        else if (strcmp(argv[i], "-ptype") == 0) {
-            int t = atoi(argv[++i]);
-            if (t >= 0 && t < (int)(sizeof(int) * 8)) {
-                if (args->ptype_mask == (1 << 1)) args->ptype_mask = 0;
-                args->ptype_mask |= (1 << t);
-            }
-        }
+            select_ptype(args, 1);
+        else if (strcmp(argv[i], "-stars") == 0)
+            select_ptype(args, 4);
+        else if (strcmp(argv[i], "-ptype") == 0)
+            select_ptype(args, atoi(argv[++i]));
 
         /* ---- Scene presets ---- */
         else if (strcmp(argv[i], "-scene") == 0)

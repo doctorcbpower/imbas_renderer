@@ -51,11 +51,18 @@ void check_input_filenames(char *filename, char *buffer,
 void read_hdf5_header(const char *filename, struct sim_info *header,
                       long long *NumPart);
 
-void read_particles_from_hdf5(const char *filename,
-                              float *x, float *y, float *z,
-                              unsigned long long *partid,
-                              int *ptype, int ptype_mask,
-                              long long *NumPartRead);
+/*
+ * Appends to the output arrays starting at *NumPartRead (set it to 0 first).
+ * Pass NULL for vx/vy/vz or partid to skip them.  With split_tasks non-zero
+ * each MPI task reads its own share, otherwise the whole snapshot.
+ * Returns 0 on success, -1 on a read failure.
+ */
+int read_particles_from_hdf5(const char *filename,
+                             float *x, float *y, float *z,
+                             float *vx, float *vy, float *vz,
+                             unsigned long long *partid,
+                             int *ptype, int num_files, int split_tasks,
+                             long long *NumPartRead);
 
 /* ------------------------------------------------------------------ */
 /* Gadget binary reader                                                 */
@@ -66,7 +73,7 @@ void read_gadget_binary_header(const char *filename, struct sim_info *header,
 
 void read_particles_from_gadget_binary(const char *filename,
                                         float *x, float *y, float *z,
-                                        int *ptype, int ptype_mask,
+                                        int *ptype, int num_files,
                                         long long *NumPartRead);
 
 #endif /* RENDER_IMAGE_IO_H */

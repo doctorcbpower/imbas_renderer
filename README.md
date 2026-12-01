@@ -48,6 +48,8 @@ make SYSTEM=Setonix
 
 Supported platform targets: `MacBook`, `MacPro`, `OzSTAR`, `Setonix`, `Naranjo`, `Magnus`.
 
+On `MacBook` and `MacPro` the compiler defaults to Homebrew `gcc-15` (also under `mpicc`), because Apple clang does not accept `-fopenmp`. Set `CC` to use a different one. In `Config.mk`, keep comments off the `ENABLE_OPENMP` and `ENABLE_MPI` lines.
+
 ### Compile-time options
 
 Set these in the `OPT` lines in the makefile or pass on the command line:
@@ -56,7 +58,7 @@ Set these in the `OPT` lines in the makefile or pass on the command line:
 |------|-------------|
 | `-DCIC` | Cloud-in-cell deposit (default, fast) |
 | `-DKERNEL_SMOOTHING` | SPH kernel deposit (slower, smoother) |
-| `-DNONPERIODIC` | Non-periodic boundary conditions |
+| `-DNONPERIODIC` | Affects only the unused 3-D SPH deposit; particles are always clipped at the image edges |
 | `-DENABLE_OPENMP` | Enable OpenMP threading |
 | `-DENABLE_MPI` | Enable MPI for distributed runs |
 | `-DLONG_IDS` | 64-bit particle IDs |
@@ -138,6 +140,8 @@ sph_cache:   snap122.hcache
 | `-stars` | Render type 4 particles |
 | `-all_types` | Render all particle types |
 | `-ptype <N>` | Keep particle type N (repeatable) |
+
+The first type you request replaces the default (dark matter); further requests add to it, in any order. All selected particles are deposited with equal weight.
 
 ### View volume
 
@@ -284,7 +288,7 @@ ffmpeg -framerate 24 -i frames.%04d.png -c:v libx264 -pix_fmt yuv420p rotation.m
 | `config.c` | YAML configuration file loader; merges into `cli_args_t` |
 | `load_particles.c` | Snapshot header reading, particle I/O, and velocity interpolation |
 | `compute_smoothing.c` | Adaptive smoothing length computation; wraps the `KERNEL_SMOOTHING` ifdef |
-| `postprocess.c` | Per-frame density map post-processing: noise floor zeroing and CIC hole inpainting |
+| `postprocess.c` | Per-frame density map post-processing: noise floor zeroing |
 | `io.c` | Low-level HDF5 and Gadget binary snapshot reader |
 | `find_neighbours.c` | Smoothing length computation — O(N) density-grid estimator and exact KNN; disk caching |
 | `flat_kd_tree.h` | Header-only flat-array kd-tree for exact KNN search |
@@ -354,11 +358,11 @@ Use `-DCIC_STRIP_HEIGHT=128` for fewer passes at the cost of 2× more RAM per st
 
 ## Smoothing length tuning (`-fast_smooth`)
 
-The O(N) estimator deposits particles onto a 128³ density grid using CIC, applies a single box-smooth pass, then estimates `h` from the local density via trilinear interpolation. Particles whose local density falls below `MIN_RHO_FRAC` (default 0.1) times the volume mean are skipped — they contribute negligible signal and their exclusion eliminates isolated-dot and grid-boundary artefacts in void regions. Skipped pixels are filled by the zero-hole inpainting pass in the render loop.
+The O(N) estimator deposits particles onto a 128³ density grid using CIC, applies a single box-smooth pass, then estimates `h` from the local density via trilinear interpolation. Particles whose local density falls below `MIN_RHO_FRAC` (default 0.1) times the volume mean are skipped, which suppresses isolated-dot and grid-boundary artefacts in void regions. Pixels that no kernel covers are left empty.
 
 To adjust the density threshold:
 - `-DMIN_RHO_FRAC=0.05` — keep more sparse particles (more structure visible in voids)
-- `-DMIN_RHO_FRAC=0.2` — skip more sparse particles (cleaner background, more inpainting)
+- `-DMIN_RHO_FRAC=0.2` — skip more sparse particles (cleaner, emptier background)
 
 The smoothing length cap is expressed in physical units relative to a 768px reference width, keeping it consistent regardless of output resolution. At `lbox=1`, `MAX_H_VOXELS=8` gives `h_max = 8/768 ≈ 1% of lbox` whether rendering at 768px or 8192px.
 
@@ -414,9 +418,21 @@ for i, snap in enumerate(snapshots):
     ])
 ```
 
-**Fixing positional jumps — velocity interpolation**
+**Fixing positional jumps — interpolating between snapshots**
 
-The `-interp_frac` flag shifts particle positions forward by a fraction of the snapshot interval using the velocity field stored in the HDF5 file. This generates smooth sub-frame transitions without reading a second snapshot.
+Set the snapshot paths (YAML or command line) and `itmax`; frame times run from t = 0 at `snap_a` to t = 1 at `snap_b`. Particles are matched by `ParticleID`, so this needs HDF5 input. A particle with no match in `snap_b` stays at its `snap_a` position.
+
+| Keys set | Motion |
+|----------|--------|
+| `snap_a`, `snap_b` | Straight lines |
+| `snap_prev`, `snap_a`, `snap_b` | Catmull-Rom curves; velocity still jumps at `snap_b` |
+| `snap_prev`, `snap_a`, `snap_b`, `snap_next` | Catmull-Rom curves with continuous velocity between intervals |
+
+The curved modes assume equally spaced snapshots. Particles are reloaded for every frame, and `-sph_cache` is ignored because positions change. `tools/render_sequence.sh` chains intervals together.
+
+**Velocity extrapolation from a single snapshot**
+
+The `-interp_frac` flag shifts particle positions forward by `interp_frac × snap_dt × Velocities`, read from the HDF5 file with no unit conversion: choose `snap_dt` so that the product is in position units. This generates smooth sub-frame transitions without reading a second snapshot.
 
 ```bash
 # Single interpolated frame: half-way between snapshot_122 and snapshot_123
@@ -484,6 +500,6 @@ subprocess.run([
 
 This produces a movie with `n_snapshots × n_interp` frames. Particles move smoothly between outputs; brightness is consistent across the full sequence.
 
-**Limitations of velocity interpolation**
+**Limitations of velocity extrapolation**
 
 The interpolation is first-order (straight-line motion), which is accurate for small `interp_frac` values but breaks down near strong interactions or mergers where the velocity field changes rapidly within a snapshot interval. For cosmological dark matter simulations with `n_interp = 10` the result is visually seamless. Reduce `n_interp` or increase `snap_dt` if you see unphysical particle trajectories.

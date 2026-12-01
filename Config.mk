@@ -2,10 +2,15 @@
 # imbas_renderer — Config.mk
 # =============================================================================
 
-ENABLE_OPENMP ?= 1	# OpenMP on? 1 yes, 0 no
-ENABLE_MPI    ?= 0	# MPI on? 1 yes, 0 no
+# Keep comments on their own lines: make includes any whitespace before an
+# inline comment in the value, which silently breaks the 1/0 tests.
+# OpenMP on? 1 yes, 0 no
+ENABLE_OPENMP ?= 1
+# MPI on? 1 yes, 0 no
+ENABLE_MPI    ?= 0
 
-OPT += -DCIC		# Include CIC
+# Include CIC
+OPT += -DCIC
 OPT += -DCIC_STRIP_HEIGHT=64
 OPT += -DMAX_H_DEPOSIT_PX=8
 OPT += -DMIN_RHO_FRAC=0.1
