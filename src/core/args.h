@@ -96,6 +96,9 @@ typedef struct {
     double depth;               /* -depth: line-of-sight depth (0 = lbox)   */
     float  spin, tilt;          /* -spin, -tilt: degrees about y, then x    */
     int    layer_ngb;           /* -layer_ngb N (0 = default per type)      */
+    char   camera_file[512];    /* -camera <file>: one view per line        */
+    double sphere;              /* -sphere: spherical cut radius (0 = off)  */
+    int    frame_first, frame_last;  /* -frames a,b: subset of the path     */
 
 } cli_args_t;
 

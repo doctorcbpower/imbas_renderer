@@ -31,6 +31,7 @@ void cli_args_default(cli_args_t *args)
     args->sph_eta     = 1.2f;
     args->image_nx    = 1920;
     args->image_ny    = 1080;
+    args->frame_last  = -1;         /* no upper limit */
 
     /* Hermite snapshot paths — all empty by default.
      * memset above zeroes snap_prev/snap_a/snap_b/snap_next,
@@ -242,6 +243,16 @@ int parse_args(int argc, char *argv[], cli_args_t *args)
             args->tilt = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "-layer_ngb") == 0)
             args->layer_ngb = atoi(argv[++i]);
+        else if (strcmp(argv[i], "-camera") == 0)
+            snprintf(args->camera_file, sizeof(args->camera_file),
+                     "%s", argv[++i]);
+        else if (strcmp(argv[i], "-sphere") == 0)
+            args->sphere = atof(argv[++i]);
+        else if (strcmp(argv[i], "-frames") == 0) {
+            if (sscanf(argv[++i], "%d,%d",
+                       &args->frame_first, &args->frame_last) != 2)
+                fprintf(stderr, "frames expects first,last\n");
+        }
 
         else
             fprintf(stderr, "Warning: unknown argument '%s' — ignored\n", argv[i]);

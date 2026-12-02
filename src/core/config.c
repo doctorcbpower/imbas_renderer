@@ -173,6 +173,13 @@ static int apply_kv(cli_args_t *args, const char *key, const char *val)
     else if (strcmp(key, "spin") == 0)      args->spin      = (float)atof(val);
     else if (strcmp(key, "tilt") == 0)      args->tilt      = (float)atof(val);
     else if (strcmp(key, "layer_ngb") == 0) args->layer_ngb = atoi(val);
+    else if (strcmp(key, "camera") == 0)
+        snprintf(args->camera_file, sizeof(args->camera_file), "%s", val);
+    else if (strcmp(key, "sphere") == 0)    args->sphere    = atof(val);
+    else if (strcmp(key, "frames") == 0) {
+        if (sscanf(val, "%d,%d", &args->frame_first, &args->frame_last) != 2)
+            fprintf(stderr, "config: frames expects \"first,last\"\n");
+    }
 
     else {
         fprintf(stderr, "config: unknown key '%s' — ignored\n", key);

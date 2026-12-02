@@ -300,8 +300,36 @@ python3 tools/colour_layers.py halo.hdf5 --supersample 2 \
 | `-depth <val>` | Line-of-sight depth (default `lbox`) |
 | `-spin <deg>`, `-tilt <deg>` | Rotate about y, then about x |
 | `-layer_ngb <N>` | Neighbours for smoothing and dispersion (default 32 for stars, 64 otherwise); fewer is sharper and noisier |
+| `-sphere <radius>` | Keep a sphere about the centre instead of a depth slab |
+| `-camera <file>` | Render one grid file per line of a camera path |
+| `-frames first,last` | Render only these frames of the path |
 
 The kernel support radius for gas is 2.5 cell radii when `Density` is present, otherwise it comes from the SWIFT smoothing length or the 32nd neighbour. Other types use the distance to the N-th neighbour. These follow the [temet](https://github.com/dnelson/temet) conventions. No `-DKERNEL_SMOOTHING` build is needed.
+
+Kernels wider than 16 pixels are deposited on coarser grids and interpolated up, so no kernel is capped and close-ups stay fast.
+
+### Camera paths and movies
+
+A camera file has one view per line; `#` starts a comment:
+
+```
+# frame  spin[deg]  tilt[deg]  width  [density_lo density_hi]
+0        0.0        0.0        0.45   3.81  7.81
+1        0.4        0.15       0.449  3.81  7.81
+```
+
+Particles and smoothing lengths are prepared once, and frame 7 is written to `<name>.0007.hdf5`. A depth slab would change as the camera turns and zooms, so a path uses a fixed sphere enclosing its widest view (override with `-sphere`, or ask for a slab with `-depth`). The optional last two columns are log10 surface density limits, which `colour_layers.py` uses unless given `--density-range`.
+
+`tools/render_flight.py` renders a path in chunks, colours the frames in parallel, deletes the large grid files as it goes and encodes the movie with ffmpeg:
+
+```bash
+python3 tools/render_flight.py --renderer ./imbas_renderer --camera camera.txt \
+    --outdir flight --styles density composite --q-range 1.05 1.70 -- \
+    -isHDF5 -dark_matter -units 0 -xc 28.4696 -yc 23.8995 -zc 23.3801 \
+    -image_size 3840,2160 -layer_ngb 24 -input snap_062
+```
+
+Frames already on disk are skipped, so an interrupted run resumes; delete the output directory after changing the view or colours. Give `--q-range` for composite movies, otherwise the hue limits come from the first frame.
 
 Limits: HDF5 only, one snapshot (no time interpolation), one MPI task (OpenMP is used), and velocities are assumed to follow the Gadget/Arepo convention. Stars are projected by mass: there are no photometric bands. `colour_layers.py` needs numpy, h5py and matplotlib.
 

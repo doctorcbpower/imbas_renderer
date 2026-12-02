@@ -24,6 +24,10 @@
  * Every particle's pixel weights sum to its mass.  Nothing is skipped for
  * being diffuse.
  *
+ * With a camera file many views are rendered from one load: particles and
+ * smoothing lengths are prepared once, then each view is rotated, projected
+ * and written to its own file.
+ *
  * Velocities follow the Gadget/Arepo convention (peculiar = stored * sqrt(a)).
  * Single task only; shared-memory parallel with OpenMP.
  */
@@ -51,7 +55,8 @@
 #define NGB_STARS        32
 #define NGB_OTHER        64
 #define H_MIN_PX         0.25f    /* support radius of half a pixel        */
-#define H_MAX_PX         250.0f   /* support radius of 500 pixels          */
+#define H_LEVEL_PX       8.0f     /* wider kernels go to a coarser grid    */
+#define MAX_LEVEL        8        /* coarsest grid: 2^8 pixels per cell    */
 #define LOAD_MARGIN      1.2      /* extra radius so edge neighbours exist */
 
 #define PROTON_MASS_G    1.67262192e-24
@@ -491,6 +496,104 @@ static void deposit(long long n, const float *px, const float *py,
 }
 
 /* ------------------------------------------------------------------ */
+/* Multi-resolution deposit                                            */
+/*                                                                      */
+/* A kernel many pixels wide is smooth, so it is deposited on a grid    */
+/* with 2^L pixels per cell (keeping h >= H_LEVEL_PX cells) which is    */
+/* then interpolated up.  The cost per particle stays bounded however    */
+/* far the view zooms in, and no kernel has to be capped.               */
+/* ------------------------------------------------------------------ */
+static inline int level_of(float h)
+{
+    int level = 0;
+    while (level < MAX_LEVEL && h >= H_LEVEL_PX * (float)(2 << level)) level++;
+    return level;
+}
+
+/*
+ * Add a coarse grid (f pixels per cell, one padding cell on every side) to the
+ * fine grid.  Bilinear interpolation at pixel centres conserves the total.
+ */
+static void upsample_add(const float *coarse, int cnx, int f,
+                         float *fine, int nx, int ny)
+{
+    float per_pixel = 1.0f / ((float)f * (float)f);
+
+#ifdef ENABLE_OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (int iy = 0; iy < ny; iy++) {
+        float v  = (iy + 0.5f) / f + 0.5f;
+        int   ky = (int)v;
+        float ty = v - ky;
+        const float *r0 = coarse + (size_t)ky * cnx;
+        const float *r1 = r0 + cnx;
+        float *out = fine + (size_t)iy * nx;
+        for (int ix = 0; ix < nx; ix++) {
+            float u  = (ix + 0.5f) / f + 0.5f;
+            int   kx = (int)u;
+            float tx = u - kx;
+            float a = r0[kx] + tx * (r0[kx+1] - r0[kx]);
+            float b = r1[kx] + tx * (r1[kx+1] - r1[kx]);
+            out[ix] += per_pixel * (a + ty * (b - a));
+        }
+    }
+}
+
+static int deposit_pyramid(long long n, const float *px, const float *py,
+                           const float *h, const float *mass, const float *q,
+                           int nx, int ny, float *grid0, float *grid1)
+{
+    long long start[MAX_LEVEL + 2] = {0};
+    for (long long i = 0; i < n; i++) start[level_of(h[i]) + 1]++;
+    for (int L = 0; L <= MAX_LEVEL; L++) start[L+1] += start[L];
+
+    /* Reorder by level, converting to that level's cell units */
+    size_t bytes = sizeof(float) * (n > 0 ? n : 1);
+    float *lx = (float *)malloc(bytes), *ly = (float *)malloc(bytes);
+    float *lh = (float *)malloc(bytes), *lm = (float *)malloc(bytes);
+    float *lq = (float *)malloc(bytes);
+    int status = -1;
+    if (!lx || !ly || !lh || !lm || !lq) goto done;
+
+    long long next[MAX_LEVEL + 1];
+    memcpy(next, start, sizeof(next));
+    for (long long i = 0; i < n; i++) {
+        int L = level_of(h[i]);
+        float inv = 1.0f / (float)(1 << L);
+        float pad = L ? 1.0f : 0.0f;
+        long long j = next[L]++;
+        lx[j] = px[i] * inv + pad;
+        ly[j] = py[i] * inv + pad;
+        lh[j] = h[i] * inv;
+        lm[j] = mass[i];
+        lq[j] = q[i];
+    }
+
+    deposit(start[1], lx, ly, lh, lm, lq, nx, ny, grid0, grid1);
+
+    for (int L = 1; L <= MAX_LEVEL; L++) {
+        long long s = start[L], count = start[L+1] - s;
+        if (count == 0) continue;
+        int f = 1 << L;
+        int cnx = (nx + f - 1) / f + 2, cny = (ny + f - 1) / f + 2;
+        float *c0 = (float *)calloc((size_t)cnx * cny, sizeof(float));
+        float *c1 = (float *)calloc((size_t)cnx * cny, sizeof(float));
+        if (!c0 || !c1) { free(c0); free(c1); goto done; }
+        deposit(count, lx + s, ly + s, lh + s, lm + s, lq + s,
+                cnx, cny, c0, c1);
+        upsample_add(c0, cnx, f, grid0, nx, ny);
+        upsample_add(c1, cnx, f, grid1, nx, ny);
+        free(c0); free(c1);
+    }
+    status = 0;
+
+done:
+    free(lx); free(ly); free(lh); free(lm); free(lq);
+    return status;
+}
+
+/* ------------------------------------------------------------------ */
 /* Output                                                              */
 /* ------------------------------------------------------------------ */
 static void write_attr_d(hid_t obj, const char *name, const double *v, int n)
@@ -529,65 +632,133 @@ static int write_grid(hid_t group, const char *name, const float *data,
 }
 
 /* ------------------------------------------------------------------ */
-/* One layer                                                           */
+/* Camera path                                                         */
 /* ------------------------------------------------------------------ */
 typedef struct {
     double centre[3], width, height, depth, spin, tilt;
+    double sphere;                 /* > 0: spherical cut of this radius  */
+    double range[2];               /* colour limits carried to the output */
+    int    has_range;
+    int    frame;
     int    nx, ny;
 } view_t;
 
-static int make_layer(const cli_args_t *cfg, const snap_info_t *info,
-                      const view_t *v, int type, hid_t out)
+/*
+ * Read "frame spin tilt width [lo hi]" lines ('#' starts a comment), keeping
+ * frames in [first, last] (last < 0: no upper limit).  Widths are multiplied by
+ * `scale`.  Returns the number of views, or -1 on error.
+ */
+static int read_camera(const char *path, const view_t *base, double scale,
+                       int first, int last, view_t **out, double *max_width)
 {
-    static const char *names[] = {"gas", "dm", "PartType2", "PartType3", "stars"};
-    char name[32];
-    if (type < 5) snprintf(name, sizeof(name), "%s", names[type]);
-    else          snprintf(name, sizeof(name), "PartType%d", type);
-
-    /* Sphere enclosing the view box at any rotation, plus neighbours */
-    double rview = 0.5 * sqrt(v->width*v->width + v->height*v->height
-                              + v->depth*v->depth);
-    parts_t p;
-    if (load_type(cfg->file_root, info, type, v->centre,
-                  LOAD_MARGIN * rview, &p) != 0) {
-        parts_free(&p);
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        fprintf(stderr, "layers: cannot open camera file '%s'\n", path);
         return -1;
     }
-    if (p.n == 0) {
-        printf("layers: %s: no particles near the view, skipped\n", name);
-        parts_free(&p);
+    view_t *views = NULL;
+    int n = 0, cap = 0, lineno = 0;
+    char line[512];
+    *max_width = 0.0;
+
+    while (fgets(line, sizeof(line), fp)) {
+        lineno++;
+        const char *c = line;
+        while (*c == ' ' || *c == '\t') c++;
+        if (*c == '#' || *c == '\n' || *c == '\r' || *c == '\0') continue;
+
+        view_t v = *base;
+        int got = sscanf(c, "%d %lf %lf %lf %lf %lf", &v.frame, &v.spin,
+                         &v.tilt, &v.width, &v.range[0], &v.range[1]);
+        if ((got != 4 && got != 6) || v.width <= 0 || v.frame < 0) {
+            fprintf(stderr, "layers: %s line %d: expected "
+                    "'frame spin tilt width [lo hi]'\n", path, lineno);
+            goto fail;
+        }
+        v.has_range = (got == 6);
+        v.width  *= scale;
+        v.height  = v.width * v.ny / v.nx;
+
+        /* The loaded volume covers the whole path, so that a subset of frames
+         * looks exactly as it does in a full run */
+        if (v.width > *max_width) *max_width = v.width;
+        if (v.frame < first || (last >= 0 && v.frame > last)) continue;
+
+        if (n == cap) {
+            cap = cap ? 2 * cap : 256;
+            view_t *tmp = (view_t *)realloc(views, sizeof(view_t) * cap);
+            if (!tmp) goto fail;
+            views = tmp;
+        }
+        views[n++] = v;
+    }
+    fclose(fp);
+    *out = views;
+    return n;
+
+fail:
+    fclose(fp);
+    free(views);
+    return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* One layer: prepared once, projected for every view                  */
+/* ------------------------------------------------------------------ */
+typedef struct {
+    parts_t     p;
+    char        name[32];
+    const char *quantity;
+} layer_t;
+
+/* Load a type and compute its smoothing radii and colour quantity */
+static int prepare_layer(const cli_args_t *cfg, const snap_info_t *info,
+                         const double centre[3], double rload, int type,
+                         layer_t *layer)
+{
+    static const char *names[] = {"gas", "dm", "PartType2", "PartType3", "stars"};
+    memset(layer, 0, sizeof(*layer));
+    if (type < 5) snprintf(layer->name, sizeof(layer->name), "%s", names[type]);
+    else          snprintf(layer->name, sizeof(layer->name), "PartType%d", type);
+
+    parts_t *p = &layer->p;
+    if (load_type(cfg->file_root, info, type, centre, rload, p) != 0) return -1;
+    if (p->n == 0) {
+        printf("layers: %s: no particles near the view, skipped\n", layer->name);
         return 0;
     }
-    if (p.n > 2000000000LL) {
-        fprintf(stderr, "layers: %s: too many particles for one view\n", name);
-        parts_free(&p);
+    if (p->n > 2000000000LL) {
+        fprintf(stderr, "layers: %s: too many particles\n", layer->name);
         return -1;
     }
 
     int k = cfg->layer_ngb > 0 ? cfg->layer_ngb
           : (type == 0 || type == 4) ? NGB_STARS : NGB_OTHER;
-    int want_radius = !p.have_radius;
-    int want_sigma  = (type != 0) && p.have_vel;
+    int want_radius = !p->have_radius;
+    int want_sigma  = (type != 0) && p->have_vel;
 
-    printf("layers: %s: %lld particles; smoothing from %s\n", name, p.n,
+    printf("layers: %s: %lld particles; smoothing from %s\n", layer->name, p->n,
            want_radius ? "nearest neighbours" : "snapshot gas fields");
     fflush(stdout);
 
     if ((want_radius || want_sigma) &&
-        neighbour_pass(&p, k, want_radius, want_sigma) != 0) {
+        neighbour_pass(p, k, want_radius, want_sigma) != 0) {
         fprintf(stderr, "layers: neighbour search failed\n");
-        parts_free(&p);
         return -1;
     }
-    const char *quantity = want_sigma ? "log10_sigma_kms"
-                         : p.have_q   ? "log10_temperature_K" : "none";
+    layer->quantity = want_sigma ? "log10_sigma_kms"
+                    : p->have_q  ? "log10_temperature_K" : "none";
+    return 0;
+}
 
-    /* Rotate (spin about y, then tilt about x) and project onto the image */
-    float *px = (float *)malloc(sizeof(float) * p.n);
-    float *py = (float *)malloc(sizeof(float) * p.n);
-    float *ph = (float *)malloc(sizeof(float) * p.n);
-    float *pm = (float *)malloc(sizeof(float) * p.n);
-    float *pq = (float *)malloc(sizeof(float) * p.n);
+/* Rotate (spin about y, then tilt about x), project, deposit and write */
+static int project_layer(const layer_t *layer, const view_t *v, hid_t out)
+{
+    const parts_t *p = &layer->p;
+    size_t bytes = sizeof(float) * p->n;
+    float *px = (float *)malloc(bytes), *py = (float *)malloc(bytes);
+    float *ph = (float *)malloc(bytes), *pm = (float *)malloc(bytes);
+    float *pq = (float *)malloc(bytes);
     size_t npix = (size_t)v->nx * v->ny;
     float *g0 = (float *)calloc(npix, sizeof(float));
     float *g1 = (float *)calloc(npix, sizeof(float));
@@ -603,32 +774,36 @@ static int make_layer(const cli_args_t *cfg, const snap_info_t *info,
     long long m = 0;
     double mass_in = 0.0;
 
-    for (long long i = 0; i < p.n; i++) {
-        double x = p.pos[3*i], y = p.pos[3*i+1], z = p.pos[3*i+2];
+    for (long long i = 0; i < p->n; i++) {
+        double x = p->pos[3*i], y = p->pos[3*i+1], z = p->pos[3*i+2];
+        if (v->sphere > 0 && x*x + y*y + z*z > v->sphere * v->sphere) continue;
+
         double x1 =  ca*x + sa*z;
         double z1 = -sa*x + ca*z;
         double y2 =  cb*y - sb*z1;
         double z2 =  sb*y + cb*z1;
 
-        if (fabs(z2) > 0.5 * v->depth) continue;
-        double r = p.radius[i];
+        if (v->sphere <= 0 && fabs(z2) > 0.5 * v->depth) continue;
+        double r = p->radius[i];
         if (fabs(x1) > 0.5*v->width + r || fabs(y2) > 0.5*v->height + r) continue;
 
         double h = 0.5 * r * ppu;                /* kernel support is 2h   */
         if (h < H_MIN_PX) h = H_MIN_PX;
-        if (h > H_MAX_PX) h = H_MAX_PX;
 
         px[m] = (float)(x1 * ppu + 0.5 * v->nx);
         py[m] = (float)(y2 * ppu + 0.5 * v->ny);
         ph[m] = (float)h;
-        pm[m] = p.mass[i];
-        pq[m] = p.q[i];
+        pm[m] = p->mass[i];
+        pq[m] = p->q[i];
         if (px[m] >= 0 && px[m] < v->nx && py[m] >= 0 && py[m] < v->ny)
-            mass_in += p.mass[i];
+            mass_in += p->mass[i];
         m++;
     }
 
-    deposit(m, px, py, ph, pm, pq, v->nx, v->ny, g0, g1);
+    if (deposit_pyramid(m, px, py, ph, pm, pq, v->nx, v->ny, g0, g1) != 0) {
+        fprintf(stderr, "layers: out of memory in deposit\n");
+        goto done;
+    }
 
     /* Per pixel -> per unit area */
     float inv_area = (float)(ppu * ppu);
@@ -639,11 +814,12 @@ static int make_layer(const cli_args_t *cfg, const snap_info_t *info,
         g1[j] *= inv_area;
     }
     printf("layers: %s: deposited %lld particles; mass in image %.6g "
-           "(particles centred in image %.6g)\n", name, m, total, mass_in);
+           "(particles centred in image %.6g)\n",
+           layer->name, m, total, mass_in);
 
-    hid_t grp = H5Gcreate2(out, name, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    hid_t grp = H5Gcreate2(out, layer->name, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
     double count = (double)m;
-    write_attr_s(grp, "quantity", quantity);
+    write_attr_s(grp, "quantity", layer->quantity);
     write_attr_d(grp, "particles", &count, 1);
     status = write_grid(grp, "mass", g0, v->nx, v->ny);
     if (status == 0) status = write_grid(grp, "mass_q", g1, v->nx, v->ny);
@@ -652,7 +828,38 @@ static int make_layer(const cli_args_t *cfg, const snap_info_t *info,
 done:
     free(px); free(py); free(ph); free(pm); free(pq);
     free(g0); free(g1);
-    parts_free(&p);
+    return status;
+}
+
+/* Write one view of every layer to `path` */
+static int write_view(const char *path, const snap_info_t *info,
+                      const view_t *v, const layer_t *layers, int nlayers)
+{
+    hid_t out = H5Fcreate(path, H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+    if (out < 0) {
+        fprintf(stderr, "layers: cannot create '%s'\n", path);
+        return -1;
+    }
+    write_attr_d(out, "centre", v->centre, 3);
+    write_attr_d(out, "width",  &v->width, 1);
+    write_attr_d(out, "height", &v->height, 1);
+    write_attr_d(out, "depth",  &v->depth, 1);
+    write_attr_d(out, "sphere", &v->sphere, 1);
+    write_attr_d(out, "spin",   &v->spin, 1);
+    write_attr_d(out, "tilt",   &v->tilt, 1);
+    if (v->has_range) write_attr_d(out, "density_range", v->range, 2);
+    write_attr_d(out, "Time",   &info->time, 1);
+    write_attr_d(out, "HubbleParam",      &info->hubble, 1);
+    write_attr_d(out, "UnitLength_in_cm", &info->unit_length, 1);
+    write_attr_d(out, "UnitMass_in_g",    &info->unit_mass, 1);
+
+    int status = 0;
+    for (int i = 0; i < nlayers && status == 0; i++)
+        status = project_layer(&layers[i], v, out);
+
+    H5Fclose(out);
+    if (status == 0) printf("layers: wrote %s\n", path);
+    fflush(stdout);
     return status;
 }
 
@@ -677,62 +884,98 @@ int render_layers(const cli_args_t *cfg)
     snap_info_t info;
     if (read_snap_info(cfg->file_root, &info) != 0) return 1;
 
-    view_t v;
+    int use_camera = (cfg->camera_file[0] != '\0');
+
+    view_t base;
+    memset(&base, 0, sizeof(base));
     double scale = (cfg->boxunits == 1 && info.box > 0) ? info.box : 1.0;
-    v.centre[0] = cfg->xcen * scale;
-    v.centre[1] = cfg->ycen * scale;
-    v.centre[2] = cfg->zcen * scale;
-    v.width  = cfg->lbox * scale;
-    v.nx     = cfg->image_nx;
-    v.ny     = cfg->image_ny;
-    if (v.width <= 0 || v.nx <= 0 || v.ny <= 0) {
+    base.centre[0] = cfg->xcen * scale;
+    base.centre[1] = cfg->ycen * scale;
+    base.centre[2] = cfg->zcen * scale;
+    base.width  = cfg->lbox * scale;
+    base.nx     = cfg->image_nx;
+    base.ny     = cfg->image_ny;
+    base.spin   = cfg->spin;
+    base.tilt   = cfg->tilt;
+    base.depth  = cfg->depth * scale;
+    base.sphere = cfg->sphere * scale;
+    if (base.nx <= 0 || base.ny <= 0 || (!use_camera && base.width <= 0)) {
         fprintf(stderr, "layers: need -lbox > 0 and a positive -image_size\n");
         return 1;
     }
-    v.height = v.width * v.ny / v.nx;            /* square pixels */
-    v.depth  = cfg->depth > 0 ? cfg->depth * scale : v.width;
-    v.spin   = cfg->spin;
-    v.tilt   = cfg->tilt;
 
-    printf("layers: %d x %d pixels, view %g x %g x %g (depth), centre "
-           "(%g, %g, %g)\n", v.nx, v.ny, v.width, v.height, v.depth,
-           v.centre[0], v.centre[1], v.centre[2]);
+    view_t *views = &base;
+    int nviews = 1;
+    double max_width = base.width;
+    if (use_camera) {
+        nviews = read_camera(cfg->camera_file, &base, scale, cfg->frame_first,
+                             cfg->frame_last, &views, &max_width);
+        if (nviews <= 0) {
+            if (nviews == 0) fprintf(stderr, "layers: no camera frames selected\n");
+            return 1;
+        }
+    }
+    double max_height = max_width * base.ny / base.nx;
+
+    /* A slab would change as the camera turns and zooms, so a camera path uses
+     * a fixed sphere around the widest view unless -depth asks for a slab */
+    if (use_camera && base.sphere <= 0 && base.depth <= 0)
+        base.sphere = 0.5 * sqrt(max_width*max_width + max_height*max_height);
+
+    for (int i = 0; i < nviews; i++) {
+        view_t *v = &views[i];
+        v->height = v->width * v->ny / v->nx;           /* square pixels */
+        v->sphere = base.sphere;
+        v->depth  = base.sphere > 0 ? 2.0 * base.sphere
+                  : base.depth  > 0 ? base.depth : v->width;
+    }
+
+    /* Radius holding every view at any rotation, plus room for neighbours */
+    double depth = base.depth > 0 ? base.depth : max_width;
+    double rview = base.sphere > 0 ? base.sphere
+                 : 0.5 * sqrt(max_width*max_width + max_height*max_height
+                              + depth*depth);
+
+    printf("layers: %d view(s) of %d x %d pixels, widest %g, %s %g, centre "
+           "(%g, %g, %g)\n", nviews, base.nx, base.ny, max_width,
+           base.sphere > 0 ? "sphere radius" : "depth",
+           base.sphere > 0 ? base.sphere : views[0].depth,
+           base.centre[0], base.centre[1], base.centre[2]);
 
     build_kernel_table();
 
-    hid_t out = H5Fcreate(cfg->layers_file, H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
-    if (out < 0) {
-        fprintf(stderr, "layers: cannot create '%s'\n", cfg->layers_file);
-        return 1;
-    }
-    write_attr_d(out, "centre", v.centre, 3);
-    write_attr_d(out, "width",  &v.width, 1);
-    write_attr_d(out, "height", &v.height, 1);
-    write_attr_d(out, "depth",  &v.depth, 1);
-    write_attr_d(out, "spin",   &v.spin, 1);
-    write_attr_d(out, "tilt",   &v.tilt, 1);
-    write_attr_d(out, "Time",   &info.time, 1);
-    write_attr_d(out, "HubbleParam",      &info.hubble, 1);
-    write_attr_d(out, "UnitLength_in_cm", &info.unit_length, 1);
-    write_attr_d(out, "UnitMass_in_g",    &info.unit_mass, 1);
-
-    int status = 0, requested = 0;
+    layer_t layers[MAX_TYPES];
+    int nlayers = 0, status = 0, requested = 0;
     for (int type = 0; type < MAX_TYPES && status == 0; type++) {
         if (cfg->ptype_mask != -1 && !(cfg->ptype_mask & (1u << type))) continue;
         requested++;
-        status = make_layer(cfg, &info, &v, type, out);
+        status = prepare_layer(cfg, &info, base.centre, LOAD_MARGIN * rview,
+                               type, &layers[nlayers]);
+        if (status == 0 && layers[nlayers].p.n > 0) nlayers++;
+        else parts_free(&layers[nlayers].p);
     }
-
-    hsize_t nlayers = 0;
-    H5Gget_num_objs(out, &nlayers);
-    H5Fclose(out);
-
     if (status == 0 && nlayers == 0) {
         fprintf(stderr, "layers: none of the %d requested types has particles "
                 "in the view\n", requested);
-        return 1;
+        status = -1;
     }
-    if (status == 0)
-        printf("layers: wrote %s\n", cfg->layers_file);
+
+    /* "out.hdf5" becomes "out.0007.hdf5" for frame 7 of a camera path */
+    char root[512];
+    snprintf(root, sizeof(root), "%s", cfg->layers_file);
+    size_t len = strlen(root);
+    if (len > 5 && strcmp(root + len - 5, ".hdf5") == 0) root[len - 5] = '\0';
+
+    for (int i = 0; i < nviews && status == 0; i++) {
+        char path[600];
+        if (use_camera)
+            snprintf(path, sizeof(path), "%s.%04d.hdf5", root, views[i].frame);
+        else
+            snprintf(path, sizeof(path), "%s", cfg->layers_file);
+        status = write_view(path, &info, &views[i], layers, nlayers);
+    }
+
+    for (int i = 0; i < nlayers; i++) parts_free(&layers[i].p);
+    if (use_camera) free(views);
     return status ? 1 : 0;
 }

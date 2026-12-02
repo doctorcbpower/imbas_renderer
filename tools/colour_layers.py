@@ -10,8 +10,9 @@ Two styles:
 
 Surface densities are physical Msun/kpc^2 when the grid file carries the
 snapshot units, otherwise code units.  Pass fixed --density-range and
---q-range values to give several images the same scale; without them
-percentiles of this image are used, and printed.
+--q-range values to give several images the same scale; without them the
+density range stored by a camera path is used, or else percentiles of this
+image, and the limits are printed.
 
 Needs numpy, h5py and matplotlib.
 """
@@ -68,6 +69,67 @@ def stretch(values, limits):
     return np.clip((values - lo) / (hi - lo), 0.0, 1.0)
 
 
+def colour(path, layer="dm", style="composite", density_range=None,
+           q_range=None, cmap=None, gamma=1.3, supersample=1):
+    """Colour one grid file.
+
+    Returns (rgb, density_range, q_range), where rgb is an (ny, nx, 3) array in
+    [0, 1] ready to save and the ranges are those actually used.  A density
+    range stored in the file (from a camera path) applies when none is given.
+    """
+    with h5py.File(path, "r") as f:
+        if layer not in f:
+            sys.exit(f"no layer '{layer}' in {path}; "
+                     f"available: {', '.join(f.keys())}")
+        mass = f[layer]["mass"][:].astype(np.float64)
+        mass_q = f[layer]["mass_q"][:].astype(np.float64)
+        quantity = f[layer].attrs["quantity"]
+        if isinstance(quantity, bytes):
+            quantity = quantity.decode()
+        factor, unit = surface_density_factor(f.attrs)
+        if density_range is None and "density_range" in f.attrs:
+            density_range = f.attrs["density_range"]
+
+    n = max(supersample, 1)
+    mass = downsample(mass, n)
+    mass_q = downsample(mass_q, n)
+
+    filled = mass > 0
+    if not filled.any():
+        # a legitimate frame of a camera path that looks at empty space
+        return np.zeros(mass.shape + (3,)), density_range, q_range
+
+    log_sigma = np.full(mass.shape, -np.inf)
+    log_sigma[filled] = np.log10(mass[filled] * factor)
+    if density_range is None:
+        density_range = np.percentile(log_sigma[filled], [2.0, 99.98])
+    level = stretch(np.where(filled, log_sigma, density_range[0]), density_range)
+
+    if style == "density":
+        rgb = colormaps[cmap or "magma"](level)[..., :3]
+    else:
+        if quantity == "none":
+            sys.exit("this layer has no second quantity; use --style density")
+        q = np.zeros(mass.shape)
+        q[filled] = mass_q[filled] / mass[filled]
+        if q_range is None:
+            # weight the percentiles by mass so empty outskirts do not set them
+            order = np.argsort(q[filled])
+            cum = np.cumsum(mass[filled][order])
+            q_range = np.interp([0.02, 0.995], cum / cum[-1], q[filled][order])
+        hues = colormaps[cmap] if cmap else HUES
+        hue = hues(stretch(q, q_range))[..., :3]
+        rgb = hue * (level ** gamma)[..., None]
+        # let the densest cores run towards white
+        core = np.clip((level - 0.82) / 0.18, 0.0, 1.0)[..., None] ** 2
+        rgb = rgb + core * (1.0 - rgb)
+
+    # dither before 8-bit quantisation to avoid banding in smooth gradients
+    noise = np.random.default_rng(1).uniform(-0.5, 0.5, rgb.shape) / 255.0
+    noise[~filled] = 0.0
+    return np.clip(rgb + noise, 0.0, 1.0), density_range, q_range
+
+
 def main():
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -87,57 +149,14 @@ def main():
                     help="average NxN grid cells into each pixel")
     args = ap.parse_args()
 
-    with h5py.File(args.grids, "r") as f:
-        if args.layer not in f:
-            sys.exit(f"no layer '{args.layer}' in {args.grids}; "
-                     f"available: {', '.join(f.keys())}")
-        mass = f[args.layer]["mass"][:].astype(np.float64)
-        mass_q = f[args.layer]["mass_q"][:].astype(np.float64)
-        quantity = f[args.layer].attrs["quantity"]
-        if isinstance(quantity, bytes):
-            quantity = quantity.decode()
-        factor, unit = surface_density_factor(f.attrs)
-
-    n = max(args.supersample, 1)
-    mass = downsample(mass, n)
-    mass_q = downsample(mass_q, n)
-
-    filled = mass > 0
-    if not filled.any():
-        sys.exit("the layer is empty")
-
-    log_sigma = np.full(mass.shape, -np.inf)
-    log_sigma[filled] = np.log10(mass[filled] * factor)
-    d_range = args.density_range or np.percentile(log_sigma[filled], [2.0, 99.98])
-    print(f"log10 surface density [{unit}]: {d_range[0]:.3f} {d_range[1]:.3f}")
-    level = stretch(np.where(filled, log_sigma, d_range[0]), d_range)
-
-    if args.style == "density":
-        rgb = colormaps[args.cmap or "magma"](level)[..., :3]
-    else:
-        if quantity == "none":
-            sys.exit("this layer has no second quantity; use --style density")
-        q = np.zeros(mass.shape)
-        q[filled] = mass_q[filled] / mass[filled]
-        if args.q_range:
-            q_range = args.q_range
-        else:
-            # weight the percentiles by mass so empty outskirts do not set them
-            order = np.argsort(q[filled])
-            cum = np.cumsum(mass[filled][order])
-            q_range = np.interp([0.02, 0.995], cum / cum[-1], q[filled][order])
-        print(f"{quantity}: {q_range[0]:.3f} {q_range[1]:.3f}")
-        cmap = colormaps[args.cmap] if args.cmap else HUES
-        hue = cmap(stretch(q, q_range))[..., :3]
-        rgb = hue * (level ** args.gamma)[..., None]
-        # let the densest cores run towards white
-        core = np.clip((level - 0.82) / 0.18, 0.0, 1.0)[..., None] ** 2
-        rgb = rgb + core * (1.0 - rgb)
-
-    # dither before 8-bit quantisation to avoid banding in smooth gradients
-    noise = np.random.default_rng(1).uniform(-0.5, 0.5, rgb.shape) / 255.0
-    noise[~filled] = 0.0
-    imsave(args.output, np.clip(rgb + noise, 0.0, 1.0))
+    rgb, d_range, q_range = colour(
+        args.grids, args.layer, args.style, args.density_range, args.q_range,
+        args.cmap, args.gamma, args.supersample)
+    if d_range is not None:
+        print(f"log10 surface density limits: {d_range[0]:.3f} {d_range[1]:.3f}")
+    if args.style == "composite" and q_range is not None:
+        print(f"colour quantity limits: {q_range[0]:.3f} {q_range[1]:.3f}")
+    imsave(args.output, rgb)
     print(f"wrote {args.output} ({rgb.shape[1]} x {rgb.shape[0]})")
 
 

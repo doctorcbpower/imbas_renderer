@@ -125,6 +125,9 @@ static void print_usage(const char *prog)
         "  [-depth <val>]          Line-of-sight depth (default lbox)\n"
         "  [-spin <deg>] [-tilt <deg>]  View rotation about y, then x\n"
         "  [-layer_ngb <N>]        Neighbours (default 32 stars, 64 others)\n"
+        "  [-camera <file>]        Lines of: frame spin tilt width [lo hi]\n"
+        "  [-frames first,last]    Render only these camera frames\n"
+        "  [-sphere <radius>]      Spherical cut instead of the depth slab\n"
         "\n"
         "3-D grid:\n"
         "  [-ngrid_z <N>]          Depth of 3-D density grid (default min(width,256))\n",
