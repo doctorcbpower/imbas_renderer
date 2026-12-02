@@ -44,7 +44,7 @@ HUES = LinearSegmentedColormap.from_list("hues", [
 
 def surface_density_factor(attrs):
     """Factor from code mass per code length^2 to physical Msun/kpc^2."""
-    h = float(attrs["HubbleParam"])
+    h = float(attrs["h_in_units"])      # 1/h in masses and lengths (1 for SWIFT)
     a = float(attrs["Time"])
     length = float(attrs["UnitLength_in_cm"])
     mass = float(attrs["UnitMass_in_g"])

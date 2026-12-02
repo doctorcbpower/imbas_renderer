@@ -304,7 +304,7 @@ python3 tools/colour_layers.py halo.hdf5 --supersample 2 \
 | `-camera <file>` | Render one grid file per line of a camera path |
 | `-frames first,last` | Render only these frames of the path |
 
-The kernel support radius for gas is 2.5 cell radii when `Density` is present, otherwise it comes from the SWIFT smoothing length or the 32nd neighbour. Other types use the distance to the N-th neighbour. These follow the [temet](https://github.com/dnelson/temet) conventions. No `-DKERNEL_SMOOTHING` build is needed.
+The kernel support radius for gas is 1.83 times the SWIFT smoothing length when the file has one, else 2.5 cell radii when `Density` is present, else the distance to the 32nd neighbour. Other types use the distance to the N-th neighbour. These follow the [temet](https://github.com/dnelson/temet) conventions. No `-DKERNEL_SMOOTHING` build is needed.
 
 Kernels wider than 16 pixels are deposited on coarser grids and interpolated up, so no kernel is capped and close-ups stay fast.
 
@@ -331,7 +331,9 @@ python3 tools/render_flight.py --renderer ./imbas_renderer --camera camera.txt \
 
 Frames already on disk are skipped, so an interrupted run resumes; delete the output directory after changing the view or colours. Give `--q-range` for composite movies, otherwise the hue limits come from the first frame.
 
-Limits: HDF5 only, one snapshot (no time interpolation), one MPI task (OpenMP is used), and velocities are assumed to follow the Gadget/Arepo convention. Stars are projected by mass: there are no photometric bands. `colour_layers.py` needs numpy, h5py and matplotlib.
+Gadget/Arepo and SWIFT snapshots are both read. Units, the scale factor and the velocity convention come from the file, and a SWIFT snapshot split over files is read from its parts a few million particles at a time. A view reaching past half a box (a full-box image, say) includes periodic images, so kernels wrap across the box faces.
+
+Limits: HDF5 only, one snapshot (no time interpolation), one MPI task (OpenMP is used). Stars are projected by mass: there are no photometric bands. `colour_layers.py` needs numpy, h5py and matplotlib.
 
 ---
 

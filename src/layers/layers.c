@@ -28,7 +28,9 @@
  * smoothing lengths are prepared once, then each view is rotated, projected
  * and written to its own file.
  *
- * Velocities follow the Gadget/Arepo convention (peculiar = stored * sqrt(a)).
+ * Gadget/Arepo and SWIFT snapshots are both read: units, scale factor and the
+ * velocity convention (peculiar = stored * a^exponent) come from the file.
+ * SWIFT snapshots split over files are read from the parts, in chunks.
  * Single task only; shared-memory parallel with OpenMP.
  */
 
@@ -68,11 +70,28 @@
 /* ------------------------------------------------------------------ */
 typedef struct {
     int    num_files;
+    int    use_parts;              /* read root.N.hdf5 rather than root.hdf5 */
     double box;                    /* 0 if unknown (non-periodic)        */
     double mass_table[MAX_TYPES];
-    double time, hubble;
+    double time;                   /* scale factor                       */
+    double h_in_units;             /* lengths and masses carry 1/h (Gadget/
+                                      Arepo: HubbleParam), else 1 (SWIFT) */
     double unit_length, unit_mass, unit_velocity;   /* cgs; 0 if unknown */
 } snap_info_t;
+
+/* Which particles to keep: a sphere about the centre, or a box (|d_k| <= half[k]) */
+typedef struct {
+    double sphere;
+    double half[3];
+} select_t;
+
+static inline int selected(const select_t *sel, const double d[3])
+{
+    if (sel->sphere > 0)
+        return d[0]*d[0] + d[1]*d[1] + d[2]*d[2] <= sel->sphere * sel->sphere;
+    return fabs(d[0]) <= sel->half[0] && fabs(d[1]) <= sel->half[1] &&
+           fabs(d[2]) <= sel->half[2];
+}
 
 /* Particles of one type near the view, positions relative to the centre */
 typedef struct {
@@ -112,12 +131,12 @@ static int parts_reserve(parts_t *p, long long need)
 /* HDF5 helpers                                                        */
 /* ------------------------------------------------------------------ */
 
-/* Read up to nmax values of attribute `name` from /Header or /Parameters.
- * Returns the number of values read, 0 if absent. */
-static int read_attr(hid_t file, const char *name, double *out, int nmax)
+/* Read up to nmax values of attribute `name` from the first of `groups` that
+ * has it.  Returns the number of values read, 0 if absent. */
+static int read_attr_from(hid_t file, const char *const *groups, int ngroups,
+                          const char *name, double *out, int nmax)
 {
-    static const char *groups[] = {"/Header", "/Parameters"};
-    for (int g = 0; g < 2; g++) {
+    for (int g = 0; g < ngroups; g++) {
         if (H5Lexists(file, groups[g], H5P_DEFAULT) <= 0) continue;
         if (H5Aexists_by_name(file, groups[g], name, H5P_DEFAULT) <= 0) continue;
         hid_t a = H5Aopen_by_name(file, groups[g], name, H5P_DEFAULT, H5P_DEFAULT);
@@ -137,37 +156,75 @@ static int read_attr(hid_t file, const char *name, double *out, int nmax)
     return 0;
 }
 
-/*
- * Read a whole dataset of ncomp values per particle as floats.  Returns a new
- * buffer, or NULL if the dataset is absent or has the wrong size.
- */
-static float *read_floats(hid_t group, const char *name,
-                          long long npart, int ncomp)
+static int read_attr(hid_t file, const char *name, double *out, int nmax)
 {
-    if (H5Lexists(group, name, H5P_DEFAULT) <= 0) return NULL;
+    static const char *const groups[] = {"/Header", "/Parameters"};
+    return read_attr_from(file, groups, 2, name, out, nmax);
+}
+
+/* Open dataset `name` if it holds npart rows of ncomp values, else -1 */
+static hid_t open_dataset(hid_t group, const char *name, long long npart, int ncomp)
+{
+    if (H5Lexists(group, name, H5P_DEFAULT) <= 0) return -1;
     hid_t d = H5Dopen2(group, name, H5P_DEFAULT);
     hid_t s = H5Dget_space(d);
-    float *buf = NULL;
-    if (H5Sget_simple_extent_npoints(s) == npart * ncomp) {
-        buf = (float *)malloc(sizeof(float) * npart * ncomp);
-        if (buf && H5Dread(d, H5T_NATIVE_FLOAT, H5S_ALL, H5S_ALL,
-                           H5P_DEFAULT, buf) < 0) {
-            free(buf);
-            buf = NULL;
-        }
-    }
+    long long have = H5Sget_simple_extent_npoints(s);
     H5Sclose(s);
-    H5Dclose(d);
-    return buf;
+    if (have != npart * ncomp) { H5Dclose(d); return -1; }
+    return d;
+}
+
+/* Try several names for the same field (Gadget/Arepo vs SWIFT spellings) */
+static hid_t open_any(hid_t group, const char *a, const char *b,
+                      long long npart, int ncomp)
+{
+    hid_t d = open_dataset(group, a, npart, ncomp);
+    if (d < 0 && b) d = open_dataset(group, b, npart, ncomp);
+    return d;
+}
+
+/* Read rows [off, off+cnt) of a dataset with ncomp columns into a buffer of
+ * the given memory type.  Returns 0 on success. */
+static int read_rows(hid_t dset, hid_t memtype, long long off, long long cnt,
+                     int ncomp, void *buf)
+{
+    hsize_t start[2] = {(hsize_t)off, 0};
+    hsize_t count[2] = {(hsize_t)cnt, (hsize_t)ncomp};
+    int rank = (ncomp > 1) ? 2 : 1;
+    hid_t fs = H5Dget_space(dset);
+    H5Sselect_hyperslab(fs, H5S_SELECT_SET, start, NULL, count, NULL);
+    hid_t ms = H5Screate_simple(rank, count, NULL);
+    herr_t st = H5Dread(dset, memtype, ms, fs, H5P_DEFAULT, buf);
+    H5Sclose(ms);
+    H5Sclose(fs);
+    return (st < 0) ? -1 : 0;
+}
+
+/* Value of the "a-scale exponent" attribute of a dataset, or `fallback` */
+static double a_exponent(hid_t dset, double fallback)
+{
+    if (H5Aexists(dset, "a-scale exponent") <= 0) return fallback;
+    hid_t a = H5Aopen(dset, "a-scale exponent", H5P_DEFAULT);
+    double v = fallback, tmp[4];
+    if (H5Aread(a, H5T_NATIVE_DOUBLE, tmp) >= 0) v = tmp[0];
+    H5Aclose(a);
+    return v;
 }
 
 static void snapshot_path(char *out, size_t len, const char *root,
-                          int file, int num_files)
+                          int file, const snap_info_t *info)
 {
-    if (num_files > 1)
+    if (info->use_parts)
         snprintf(out, len, "%s.%d.hdf5", root, file);
     else
         snprintf(out, len, "%s.hdf5", root);
+}
+
+static int file_exists(const char *path)
+{
+    FILE *fp = fopen(path, "r");
+    if (fp) fclose(fp);
+    return fp != NULL;
 }
 
 static int read_snap_info(const char *root, snap_info_t *info)
@@ -175,10 +232,11 @@ static int read_snap_info(const char *root, snap_info_t *info)
     char path[1024];
     memset(info, 0, sizeof(*info));
 
-    snprintf(path, sizeof(path), "%s.hdf5", root);
-    FILE *fp = fopen(path, "r");
-    if (fp) fclose(fp);
-    else snprintf(path, sizeof(path), "%s.0.hdf5", root);
+    /* A SWIFT snapshot split over files has a small virtual file root.hdf5
+     * that links the parts: read the parts directly, a chunk at a time. */
+    snprintf(path, sizeof(path), "%s.0.hdf5", root);
+    info->use_parts = file_exists(path);
+    if (!info->use_parts) snprintf(path, sizeof(path), "%s.hdf5", root);
 
     hid_t f = H5Fopen(path, H5F_ACC_RDONLY, H5P_DEFAULT);
     if (f < 0) {
@@ -187,33 +245,53 @@ static int read_snap_info(const char *root, snap_info_t *info)
     }
     double v;
     info->num_files = read_attr(f, "NumFilesPerSnapshot", &v, 1) ? (int)v : 1;
+    if (!info->use_parts) info->num_files = 1;
     if (read_attr(f, "BoxSize", &v, 1)) info->box = v;
     read_attr(f, "MassTable", info->mass_table, MAX_TYPES);
-    info->time = read_attr(f, "Time", &v, 1) ? v : 1.0;
-    if (read_attr(f, "HubbleParam", &v, 1))              info->hubble = v;
-    if (read_attr(f, "UnitLength_in_cm", &v, 1))         info->unit_length = v;
-    if (read_attr(f, "UnitMass_in_g", &v, 1))            info->unit_mass = v;
-    if (read_attr(f, "UnitVelocity_in_cm_per_s", &v, 1)) info->unit_velocity = v;
+
+    /* SWIFT: "Scale-factor" is the scale factor and "Time" is cosmic time */
+    if (read_attr(f, "Scale-factor", &v, 1))   info->time = v;
+    else if (read_attr(f, "Time", &v, 1))      info->time = v;
+    else                                       info->time = 1.0;
+
+    static const char *const unit_groups[] = {"/InternalCodeUnits", "/Units"};
+    double ul = 0, um = 0, ut = 0;
+    int swift = read_attr_from(f, unit_groups, 2, "Unit length in cgs (U_L)", &ul, 1) &&
+                read_attr_from(f, unit_groups, 2, "Unit mass in cgs (U_M)", &um, 1) &&
+                read_attr_from(f, unit_groups, 2, "Unit time in cgs (U_t)", &ut, 1);
+    if (swift) {
+        info->unit_length   = ul;
+        info->unit_mass     = um;
+        info->unit_velocity = (ut > 0) ? ul / ut : 0.0;
+        info->h_in_units    = 1.0;             /* SWIFT units carry no h */
+    } else {
+        if (read_attr(f, "UnitLength_in_cm", &v, 1))         info->unit_length = v;
+        if (read_attr(f, "UnitMass_in_g", &v, 1))            info->unit_mass = v;
+        if (read_attr(f, "UnitVelocity_in_cm_per_s", &v, 1)) info->unit_velocity = v;
+        info->h_in_units = read_attr(f, "HubbleParam", &v, 1) ? v : 0.0;
+    }
     H5Fclose(f);
     return 0;
 }
 
 /* ------------------------------------------------------------------ */
-/* Load one particle type within `rload` of the centre                 */
+/* Load one particle type inside the selection, in chunks              */
 /* ------------------------------------------------------------------ */
+#ifndef CHUNK_ROWS
+#define CHUNK_ROWS (1LL << 22)
+#endif
+
 static int load_type(const char *root, const snap_info_t *info, int type,
-                     const double centre[3], double rload, parts_t *p)
+                     const double centre[3], const select_t *sel, parts_t *p)
 {
     double kms = info->unit_velocity > 0 ? info->unit_velocity / 1.0e5 : 1.0;
-    double vscale = sqrt(info->time > 0 && info->time <= 1.0001 ? info->time : 1.0)
-                  * kms;
     int first = 1;
 
     memset(p, 0, sizeof(*p));
 
     for (int file = 0; file < info->num_files; file++) {
         char path[1024], gname[32];
-        snapshot_path(path, sizeof(path), root, file, info->num_files);
+        snapshot_path(path, sizeof(path), root, file, info);
         hid_t f = H5Fopen(path, H5F_ACC_RDONLY, H5P_DEFAULT);
         if (f < 0) {
             fprintf(stderr, "layers: cannot open '%s'\n", path);
@@ -233,100 +311,143 @@ static int load_type(const char *root, const snap_info_t *info, int type,
         }
         if (n == 0) { H5Gclose(g); H5Fclose(f); continue; }
 
-        /* Coordinates in double: the offset from the centre keeps precision */
-        double *xyz = (double *)malloc(sizeof(double) * 3 * n);
-        hid_t d = H5Dopen2(g, "Coordinates", H5P_DEFAULT);
-        herr_t st = xyz ? H5Dread(d, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL,
-                                  H5P_DEFAULT, xyz) : -1;
-        H5Dclose(d);
-
-        float *vel  = read_floats(g, "Velocities", n, 3);
-        float *mass = read_floats(g, "Masses", n, 1);
-        float *rho = NULL, *hsml = NULL, *temp = NULL, *u = NULL, *xe = NULL;
+        hid_t d_pos  = open_dataset(g, "Coordinates", n, 3);
+        hid_t d_vel  = open_dataset(g, "Velocities", n, 3);
+        hid_t d_mass = open_dataset(g, "Masses", n, 1);
+        hid_t d_rho = -1, d_hsml = -1, d_temp = -1, d_u = -1, d_xe = -1;
         if (type == 0) {
-            rho  = read_floats(g, "Density", n, 1);
-            hsml = read_floats(g, "SmoothingLength", n, 1);
-            if (!hsml) hsml = read_floats(g, "SmoothingLengths", n, 1);
-            temp = read_floats(g, "Temperature", n, 1);
-            if (!temp) temp = read_floats(g, "Temperatures", n, 1);
-            u    = read_floats(g, "InternalEnergy", n, 1);
-            if (!u) u = read_floats(g, "InternalEnergies", n, 1);
-            xe   = read_floats(g, "ElectronAbundance", n, 1);
+            d_rho  = open_any(g, "Density", "Densities", n, 1);
+            d_hsml = open_any(g, "SmoothingLength", "SmoothingLengths", n, 1);
+            d_temp = open_any(g, "Temperature", "Temperatures", n, 1);
+            d_u    = open_any(g, "InternalEnergy", "InternalEnergies", n, 1);
+            d_xe   = open_dataset(g, "ElectronAbundance", n, 1);
         }
 
+        /* SWIFT stores peculiar velocities (a-scale exponent 0); Gadget and
+         * Arepo store peculiar / sqrt(a).  Honour the exponent when present. */
+        double exponent = (d_vel >= 0) ? a_exponent(d_vel, 0.5) : 0.5;
+        double a = (info->time > 0 && info->time <= 1.0001) ? info->time : 1.0;
+        double vscale = pow(a, exponent) * kms;
+
         int bad = 0;
-        if (st < 0) {
+        if (d_pos < 0) {
             fprintf(stderr, "layers: cannot read %s/Coordinates in '%s'\n",
                     gname, path);
             bad = 1;
-        } else if (!mass && info->mass_table[type] <= 0.0) {
+        } else if (d_mass < 0 && info->mass_table[type] <= 0.0) {
             fprintf(stderr, "layers: %s has no Masses and no MassTable entry\n",
                     gname);
             bad = 1;
         }
 
-        int have_vel    = (vel != NULL);
-        int have_radius = (type == 0) && ((rho && mass) || (rho && info->mass_table[0] > 0) || hsml);
+        /* SPH gas carries its own smoothing length; Arepo cells have a density */
+        int have_vel    = (d_vel >= 0);
+        int have_radius = (type == 0) &&
+                          (d_hsml >= 0 || (d_rho >= 0 && (d_mass >= 0 || info->mass_table[0] > 0)));
         int have_temp   = (type == 0) &&
-                          (temp || (u && info->unit_velocity > 0));
+                          (d_temp >= 0 || (d_u >= 0 && info->unit_velocity > 0));
         if (first) {
-            p->have_vel    = have_vel;
-            p->have_radius = have_radius;
-            p->have_q      = have_temp;
+            p->have_vel = have_vel; p->have_radius = have_radius; p->have_q = have_temp;
             first = 0;
         } else {
-            p->have_vel    &= have_vel;
-            p->have_radius &= have_radius;
-            p->have_q      &= have_temp;
+            p->have_vel &= have_vel; p->have_radius &= have_radius; p->have_q &= have_temp;
         }
 
-        for (long long i = 0; !bad && i < n; i++) {
-            double d3[3], r2 = 0.0;
-            for (int k = 0; k < 3; k++) {
-                d3[k] = xyz[3*i + k] - centre[k];
-                if (info->box > 0) d3[k] -= info->box * floor(d3[k] / info->box + 0.5);
-                r2 += d3[k] * d3[k];
-            }
-            if (r2 > rload * rload) continue;
+        long long cap = (n < CHUNK_ROWS) ? n : CHUNK_ROWS;
+        double *xyz  = (double *)malloc(sizeof(double) * 3 * cap);
+        float  *vel  = d_vel  >= 0 ? (float *)malloc(sizeof(float) * 3 * cap) : NULL;
+        float  *mass = d_mass >= 0 ? (float *)malloc(sizeof(float) * cap) : NULL;
+        float  *rho  = d_rho  >= 0 ? (float *)malloc(sizeof(float) * cap) : NULL;
+        float  *hsml = d_hsml >= 0 ? (float *)malloc(sizeof(float) * cap) : NULL;
+        float  *temp = d_temp >= 0 ? (float *)malloc(sizeof(float) * cap) : NULL;
+        float  *u    = d_u    >= 0 ? (float *)malloc(sizeof(float) * cap) : NULL;
+        float  *xe   = d_xe   >= 0 ? (float *)malloc(sizeof(float) * cap) : NULL;
+        if (!xyz || (d_vel >= 0 && !vel) || (d_mass >= 0 && !mass)) bad = 1;
 
-            if (parts_reserve(p, p->n + 1) != 0) {
-                fprintf(stderr, "layers: out of memory\n");
+        for (long long off = 0; !bad && off < n; off += CHUNK_ROWS) {
+            long long cnt = (n - off < CHUNK_ROWS) ? n - off : CHUNK_ROWS;
+            if (read_rows(d_pos, H5T_NATIVE_DOUBLE, off, cnt, 3, xyz) ||
+                (vel  && read_rows(d_vel,  H5T_NATIVE_FLOAT, off, cnt, 3, vel))  ||
+                (mass && read_rows(d_mass, H5T_NATIVE_FLOAT, off, cnt, 1, mass)) ||
+                (rho  && read_rows(d_rho,  H5T_NATIVE_FLOAT, off, cnt, 1, rho))  ||
+                (hsml && read_rows(d_hsml, H5T_NATIVE_FLOAT, off, cnt, 1, hsml)) ||
+                (temp && read_rows(d_temp, H5T_NATIVE_FLOAT, off, cnt, 1, temp)) ||
+                (u    && read_rows(d_u,    H5T_NATIVE_FLOAT, off, cnt, 1, u))    ||
+                (xe   && read_rows(d_xe,   H5T_NATIVE_FLOAT, off, cnt, 1, xe))) {
+                fprintf(stderr, "layers: read failed in %s of '%s'\n", gname, path);
                 bad = 1;
                 break;
             }
-            long long j = p->n++;
-            double m = mass ? mass[i] : info->mass_table[type];
-            p->mass[j] = (float)m;
-            for (int k = 0; k < 3; k++) {
-                p->pos[3*j + k] = (float)d3[k];
-                p->vel[3*j + k] = vel ? (float)(vel[3*i + k] * vscale) : 0.0f;
-            }
-            p->radius[j] = 0.0f;
-            if (have_radius) {
-                if (rho && rho[i] > 0.0f)
-                    p->radius[j] = (float)(GAS_CELL_FACTOR *
-                                   cbrt(3.0 * m / (4.0 * M_PI * rho[i])));
-                else if (hsml)
-                    p->radius[j] = (float)(SWIFT_SUPPORT * hsml[i]);
-            }
-            p->q[j] = 0.0f;
-            if (have_temp) {
-                double T;
-                if (temp) {
-                    T = temp[i];
-                } else {
-                    double ne = xe ? xe[i] : 1.158;       /* fully ionised */
-                    double mu = 4.0 / (1.0 + 3.0*HYDROGEN_X
-                                       + 4.0*HYDROGEN_X*ne);
-                    double ucgs = u[i] * info->unit_velocity * info->unit_velocity;
-                    T = (2.0/3.0) * ucgs * mu * PROTON_MASS_G / BOLTZMANN_CGS;
+
+            for (long long i = 0; i < cnt; i++) {
+                /* Nearest periodic image of the particle to the centre */
+                double nearest[3];
+                for (int k = 0; k < 3; k++) {
+                    nearest[k] = xyz[3*i + k] - centre[k];
+                    if (info->box > 0)
+                        nearest[k] -= info->box * floor(nearest[k] / info->box + 0.5);
                 }
-                p->q[j] = (float)log10(T > 1.0 ? T : 1.0);
-            }
+
+                /* A selection reaching past half a box also holds the images
+                 * on the far side, so a view of the whole box keeps the
+                 * kernels of particles near its faces */
+                int nshift[3];
+                for (int k = 0; k < 3; k++) {
+                    double extent = sel->sphere > 0 ? sel->sphere : sel->half[k];
+                    nshift[k] = (info->box > 0 && extent > 0.5 * info->box) ? 3 : 1;
+                }
+
+            for (int sx = 0; sx < nshift[0]; sx++)
+            for (int sy = 0; sy < nshift[1]; sy++)
+            for (int sz = 0; sz < nshift[2]; sz++) {
+                static const int shift_of[3] = {0, 1, -1};
+                double d3[3] = {nearest[0] + shift_of[sx] * info->box,
+                                nearest[1] + shift_of[sy] * info->box,
+                                nearest[2] + shift_of[sz] * info->box};
+                if (!selected(sel, d3)) continue;
+
+                if (parts_reserve(p, p->n + 1) != 0) {
+                    fprintf(stderr, "layers: out of memory\n");
+                    bad = 1;
+                    break;
+                }
+                long long j = p->n++;
+                double m = mass ? mass[i] : info->mass_table[type];
+                p->mass[j] = (float)m;
+                for (int k = 0; k < 3; k++) {
+                    p->pos[3*j + k] = (float)d3[k];
+                    p->vel[3*j + k] = vel ? (float)(vel[3*i + k] * vscale) : 0.0f;
+                }
+                p->radius[j] = 0.0f;
+                if (have_radius) {
+                    if (hsml)
+                        p->radius[j] = (float)(SWIFT_SUPPORT * hsml[i]);
+                    else if (rho && rho[i] > 0.0f)
+                        p->radius[j] = (float)(GAS_CELL_FACTOR *
+                                       cbrt(3.0 * m / (4.0 * M_PI * rho[i])));
+                }
+                p->q[j] = 0.0f;
+                if (have_temp) {
+                    double T;
+                    if (temp) {
+                        T = temp[i];
+                    } else {
+                        double ne = xe ? xe[i] : 1.158;       /* fully ionised */
+                        double mu = 4.0 / (1.0 + 3.0*HYDROGEN_X
+                                           + 4.0*HYDROGEN_X*ne);
+                        double ucgs = u[i] * info->unit_velocity * info->unit_velocity;
+                        T = (2.0/3.0) * ucgs * mu * PROTON_MASS_G / BOLTZMANN_CGS;
+                    }
+                    p->q[j] = (float)log10(T > 1.0 ? T : 1.0);
+                }
+            }   /* image shifts */
+            }   /* particles in the chunk */
         }
 
         free(xyz); free(vel); free(mass);
         free(rho); free(hsml); free(temp); free(u); free(xe);
+        hid_t all[] = {d_pos, d_vel, d_mass, d_rho, d_hsml, d_temp, d_u, d_xe};
+        for (int i = 0; i < 8; i++) if (all[i] >= 0) H5Dclose(all[i]);
         H5Gclose(g);
         H5Fclose(f);
         if (bad) return -1;
@@ -713,7 +834,7 @@ typedef struct {
 
 /* Load a type and compute its smoothing radii and colour quantity */
 static int prepare_layer(const cli_args_t *cfg, const snap_info_t *info,
-                         const double centre[3], double rload, int type,
+                         const double centre[3], const select_t *sel, int type,
                          layer_t *layer)
 {
     static const char *names[] = {"gas", "dm", "PartType2", "PartType3", "stars"};
@@ -722,7 +843,7 @@ static int prepare_layer(const cli_args_t *cfg, const snap_info_t *info,
     else          snprintf(layer->name, sizeof(layer->name), "PartType%d", type);
 
     parts_t *p = &layer->p;
-    if (load_type(cfg->file_root, info, type, centre, rload, p) != 0) return -1;
+    if (load_type(cfg->file_root, info, type, centre, sel, p) != 0) return -1;
     if (p->n == 0) {
         printf("layers: %s: no particles near the view, skipped\n", layer->name);
         return 0;
@@ -849,7 +970,7 @@ static int write_view(const char *path, const snap_info_t *info,
     write_attr_d(out, "tilt",   &v->tilt, 1);
     if (v->has_range) write_attr_d(out, "density_range", v->range, 2);
     write_attr_d(out, "Time",   &info->time, 1);
-    write_attr_d(out, "HubbleParam",      &info->hubble, 1);
+    write_attr_d(out, "h_in_units",       &info->h_in_units, 1);
     write_attr_d(out, "UnitLength_in_cm", &info->unit_length, 1);
     write_attr_d(out, "UnitMass_in_g",    &info->unit_mass, 1);
 
@@ -930,11 +1051,26 @@ int render_layers(const cli_args_t *cfg)
                   : base.depth  > 0 ? base.depth : v->width;
     }
 
-    /* Radius holding every view at any rotation, plus room for neighbours */
+    /* What to load: everything any view can see, plus room for neighbours.
+     * An unrotated slab needs only a box; anything else needs the sphere
+     * holding the view at every rotation. */
     double depth = base.depth > 0 ? base.depth : max_width;
-    double rview = base.sphere > 0 ? base.sphere
-                 : 0.5 * sqrt(max_width*max_width + max_height*max_height
-                              + depth*depth);
+    select_t sel;
+    memset(&sel, 0, sizeof(sel));
+    int axis_aligned = !use_camera && base.sphere <= 0 &&
+                       base.spin == 0.0f && base.tilt == 0.0f;
+    if (base.sphere > 0) {
+        sel.sphere = LOAD_MARGIN * base.sphere;
+    } else if (axis_aligned) {
+        sel.half[0] = LOAD_MARGIN * 0.5 * max_width;
+        sel.half[1] = LOAD_MARGIN * 0.5 * max_height;
+        sel.half[2] = LOAD_MARGIN * 0.5 * depth;
+    } else {
+        sel.sphere = LOAD_MARGIN * 0.5 * sqrt(max_width*max_width
+                                     + max_height*max_height + depth*depth);
+    }
+    double rview = sel.sphere > 0 ? sel.sphere / LOAD_MARGIN : 0.0;
+    (void)rview;
 
     printf("layers: %d view(s) of %d x %d pixels, widest %g, %s %g, centre "
            "(%g, %g, %g)\n", nviews, base.nx, base.ny, max_width,
@@ -949,8 +1085,7 @@ int render_layers(const cli_args_t *cfg)
     for (int type = 0; type < MAX_TYPES && status == 0; type++) {
         if (cfg->ptype_mask != -1 && !(cfg->ptype_mask & (1u << type))) continue;
         requested++;
-        status = prepare_layer(cfg, &info, base.centre, LOAD_MARGIN * rview,
-                               type, &layers[nlayers]);
+        status = prepare_layer(cfg, &info, base.centre, &sel, type, &layers[nlayers]);
         if (status == 0 && layers[nlayers].p.n > 0) nlayers++;
         else parts_free(&layers[nlayers].p);
     }
