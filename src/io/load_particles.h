@@ -1,33 +1,22 @@
 /*
  * load_particles.h — snapshot reading and position interpolation.
  *
- * Two interpolation modes are available:
+ * Two interpolation modes are available, both matching particles between
+ * snapshots by ParticleID (HDF5 only):
  *
- *   load_particles_hermite()   — 2-snapshot Hermite, finite-difference tangents.
- *                                Tangent = (xB - xA), periodically wrapped.
- *                                Particles matched by array index (assumes
- *                                same ordering in both snapshots).
+ *   load_particles_hermite()   — snap_a, snap_b.  Linear in time.
  *
- *   load_particles_hermite3()  — 3-snapshot Catmull-Rom Hermite.
- *                                Reads snap_prev, snap_a (middle), snap_b.
- *                                Particles matched by ParticleID (64-bit)
- *                                using radix sort — robust to reordering
- *                                between snapshots.
- *                                Tangents:
- *                                  m0 = wrap(xA - xPrev) / 2   (at left endpoint)
- *                                  m1 = wrap(xB - xA)    / 2   (at right endpoint,
- *                                                                one-sided backward diff)
- *                                With a 4th snapshot (snap_next) the right tangent
- *                                becomes the full centred difference:
- *                                  m1 = wrap(xNext - xA) / 2
+ *   load_particles_hermite3()  — snap_prev, snap_a, snap_b [, snap_next].
+ *                                Catmull-Rom cubic between snap_a and snap_b.
  *
  * Both functions write periodically-wrapped interpolated positions into
- * the caller-supplied (*x,*y,*z) pointers (allocated internally).
+ * the caller-supplied (*x,*y,*z) pointers (allocated internally; the caller
+ * frees them).
  *
  * Mode selection in cli_args_t:
- *   snap_prev[0] != '\0'  →  hermite3_mode()  →  load_particles_hermite3()
- *   snap_a[0]   != '\0'   →  hermite_mode()   →  load_particles_hermite()
- *   otherwise             →  single-snapshot  →  load_particles()
+ *   snap_prev, snap_a, snap_b set  →  hermite3_mode()  →  load_particles_hermite3()
+ *   snap_a, snap_b set             →  hermite_mode()   →  load_particles_hermite()
+ *   otherwise                      →  single-snapshot  →  load_particles()
  */
 
 #ifndef LOAD_PARTICLES_H
@@ -60,7 +49,7 @@ int load_particles(const cli_args_t      *cfg,
                    long long             *NumPartRead_out);
 
 /* ------------------------------------------------------------------ */
-/* Two-snapshot Hermite (index-matched, finite-difference tangents)    */
+/* Two snapshots (ID-matched, linear in time)                          */
 /* ------------------------------------------------------------------ */
 
 int load_particles_hermite(const cli_args_t      *cfg,

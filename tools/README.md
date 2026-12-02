@@ -2,12 +2,12 @@
 
 ## Overview
 
-`render_sequence.sh` wraps `render_image` to produce a **single, self-consistently
+`render_sequence.sh` wraps `imbas_renderer` to produce a **single, self-consistently
 numbered sequence of PNG frames** across an arbitrary number of snapshots.  You
 point it at a plain-text list of snapshot roots and it handles:
 
 - assigning `snap_a` / `snap_b` / `snap_prev` / `snap_next` per interval
-- running `render_image` once per snapshot interval with `-itmax N`
+- running `imbas_renderer` once per snapshot interval with `-itmax N`
 - renaming each interval's frames into one global `frame.0000.png … frame.NNNN.png`
   sequence (no duplicate endpoint frames)
 - optionally running multiple intervals in parallel with `-j`
@@ -23,7 +23,7 @@ chmod +x render_sequence.sh
 
 # 2-snapshot Hermite, 8 interpolated + 1 endpoint = 9 frames per gap
 ./render_sequence.sh \
-    --binary ./render_image \
+    --binary ./imbas_renderer \
     --config base.yml \
     --outdir ./frames \
     --nframes 9 \
@@ -55,13 +55,13 @@ One snapshot root per line; `#` comments and blank lines are skipped:
 
 | Flag | Long form | Default | Description |
 |------|-----------|---------|-------------|
-| `-b` | `--binary` | _(required)_ | Path to the `render_image` binary |
+| `-b` | `--binary` | _(required)_ | Path to the `imbas_renderer` binary |
 | `-c` | `--config` | _(required)_ | Base YAML config (all shared settings go here) |
 | `-o` | `--outdir` | _(required)_ | Output directory for PNG frames |
 | `-n` | `--nframes` | `9` | Frames per interval **including both endpoint frames** |
 | `-m` | `--mode` | `hermite` | `hermite` / `catmull` / `catmull4` |
 | `-p` | `--prefix` | `frame` | Filename prefix (e.g. `frame` → `frame.0000.png`) |
-| `-j` | `--jobs` | `1` | Parallel render_image processes |
+| `-j` | `--jobs` | `1` | Parallel imbas_renderer processes |
 | `-d` | `--dry-run` | off | Print commands only, write nothing |
 | `-v` | `--verbose` | off | Extra progress output |
 
@@ -69,9 +69,9 @@ One snapshot root per line; `#` comments and blank lines are skipped:
 
 ## Interpolation modes and snapshot roles
 
-### `hermite` — 2-snapshot cubic Hermite (your current default)
+### `hermite` — 2 snapshots, straight lines (the default)
 
-Uses `snap_a` and `snap_b`.  The script assigns:
+Uses `snap_a` and `snap_b`.  With only the two end positions the motion is a straight line between them.  The script assigns:
 
 ```
 interval i:  snap_a = snaps[i]   snap_b = snaps[i+1]
@@ -81,7 +81,7 @@ Needs at least **2** snapshots.  K = N_snaps − 1 intervals.
 
 ### `catmull` — 3-snapshot Catmull-Rom
 
-Uses `snap_prev`, `snap_a`, `snap_b`.  Smoother tangents at interval boundaries.
+Uses `snap_prev`, `snap_a`, `snap_b`.  Curved motion; the velocity still jumps where one interval meets the next, because the tangent at `snap_b` is one-sided.
 
 ```
 interval i:  snap_prev = snaps[i]   snap_a = snaps[i+1]   snap_b = snaps[i+2]
@@ -91,7 +91,7 @@ Needs at least **3** snapshots.  K = N_snaps − 2 intervals.
 
 ### `catmull4` — 4-snapshot Catmull-Rom
 
-Adds `snap_next` for a fully centred tangent at the right endpoint too.
+Adds `snap_next` for a fully centred tangent at the right endpoint too, so velocity is continuous across intervals.  The curved modes assume equally spaced snapshots.
 
 ```
 interval i:  snap_prev = snaps[i]   snap_a = snaps[i+1]

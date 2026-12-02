@@ -111,30 +111,19 @@ static int apply_kv(cli_args_t *args, const char *key, const char *val)
 
     /* ---- Particle type ---- */
     else if (strcmp(key, "all_types") == 0) {
-        if (yaml_bool(val)) args->ptype_mask = -1;
+        if (yaml_bool(val)) { args->ptype_mask = -1; args->ptype_explicit = 1; }
     }
     else if (strcmp(key, "gas") == 0) {
-        if (yaml_bool(val)) {
-            if (args->ptype_mask == (1 << 1)) args->ptype_mask = 0;
-            args->ptype_mask |= (1 << 0);
-        }
+        if (yaml_bool(val)) select_ptype(args, 0);
     }
     else if (strcmp(key, "dark_matter") == 0) {
-        if (yaml_bool(val)) args->ptype_mask |= (1 << 1);
+        if (yaml_bool(val)) select_ptype(args, 1);
     }
     else if (strcmp(key, "stars") == 0) {
-        if (yaml_bool(val)) {
-            if (args->ptype_mask == (1 << 1)) args->ptype_mask = 0;
-            args->ptype_mask |= (1 << 4);
-        }
+        if (yaml_bool(val)) select_ptype(args, 4);
     }
-    else if (strcmp(key, "ptype") == 0) {
-        int t = atoi(val);
-        if (t >= 0 && t < (int)(sizeof(int) * 8)) {
-            if (args->ptype_mask == (1 << 1)) args->ptype_mask = 0;
-            args->ptype_mask |= (1 << t);
-        }
-    }
+    else if (strcmp(key, "ptype") == 0)
+        select_ptype(args, atoi(val));
 
     /* ---- Scene preset ---- */
     else if (strcmp(key, "scene") == 0)
@@ -172,6 +161,26 @@ static int apply_kv(cli_args_t *args, const char *key, const char *val)
 
     /* ---- 3-D grid ---- */
     else if (strcmp(key, "ngrid_z") == 0) args->ngrid_z = atoi(val);
+
+    /* ---- Layers mode ---- */
+    else if (strcmp(key, "layers") == 0)
+        snprintf(args->layers_file, sizeof(args->layers_file), "%s", val);
+    else if (strcmp(key, "image_size") == 0) {
+        if (sscanf(val, "%d,%d", &args->image_nx, &args->image_ny) != 2)
+            fprintf(stderr, "config: image_size expects \"nx,ny\"\n");
+    }
+    else if (strcmp(key, "depth") == 0)     args->depth     = atof(val);
+    else if (strcmp(key, "spin") == 0)      args->spin      = (float)atof(val);
+    else if (strcmp(key, "tilt") == 0)      args->tilt      = (float)atof(val);
+    else if (strcmp(key, "layer_ngb") == 0) args->layer_ngb = atoi(val);
+    else if (strcmp(key, "gas_support") == 0) args->gas_support = atof(val);
+    else if (strcmp(key, "camera") == 0)
+        snprintf(args->camera_file, sizeof(args->camera_file), "%s", val);
+    else if (strcmp(key, "sphere") == 0)    args->sphere    = atof(val);
+    else if (strcmp(key, "frames") == 0) {
+        if (sscanf(val, "%d,%d", &args->frame_first, &args->frame_last) != 2)
+            fprintf(stderr, "config: frames expects \"first,last\"\n");
+    }
 
     else {
         fprintf(stderr, "config: unknown key '%s' — ignored\n", key);

@@ -3,45 +3,33 @@
  *
  * Contains:
  *   load_snapshot_header()      — filename resolution, header read, boxunits scaling
- *   load_particles()            — single-snapshot read + linear extrapolation (legacy)
- *   load_particles_hermite()    — 2-snapshot cubic Hermite, index-matched,
- *                                 finite-difference tangents, periodic wrapping
- *   load_particles_hermite3()   — 3 or 4-snapshot Catmull-Rom Hermite, ID-matched
- *                                 via radix sort, periodic wrapping
+ *   load_particles()            — single snapshot, optional velocity extrapolation
+ *   load_particles_hermite()    — 2 snapshots, linear in time, ID-matched
+ *   load_particles_hermite3()   — 3 or 4 snapshots, Catmull-Rom, ID-matched
  *
- * Hermite scheme (2-snapshot)
- * ---------------------------
- * Tangent vectors are derived from the finite difference of the two snapshot
- * positions rather than from the stored velocity field.  Velocities in SWIFT
- * outputs are peculiar velocities in km/s; converting them to comoving position
- * units requires knowing H(a) and the internal time unit, and the Hubble drag
- * term anti-correlates with the peculiar displacement making a naive conversion
- * produce negative effective dt.  The finite-difference approach is unit-agnostic.
+ * Two snapshots
+ * -------------
+ * With only the two end positions the tangents can only be the displacement
+ * between them, and a cubic Hermite curve with those tangents is a straight
+ * line.  Use 3 or 4 snapshots for curved trajectories.
  *
- *   tangent[k] = wrap(xB[k] - xA[k])   — periodically wrapped displacement
+ * Velocities are not used for interpolation: SWIFT outputs peculiar velocities
+ * in km/s, and converting them to comoving position units needs H(a) and the
+ * internal time unit.
  *
- * With dt = 1 the Hermite formula is:
- *   p(t) = h00*xA + h10*tangent + h01*xB + h11*tangent
+ * Catmull-Rom (3 or 4 snapshots)
+ * ------------------------------
+ *   m0 = (xB - xPrev) / 2      tangent at A
+ *   m1 = (xNext - xA) / 2      tangent at B (4 snapshots)
+ *      = (xB - xA)             one-sided  (3 snapshots)
  *
- * Catmull-Rom scheme (3 or 4-snapshot)
- * -------------------------------------
- * Uses the Catmull-Rom centred-difference tangents for smoother motion:
+ * Velocity is continuous across intervals only with 4 snapshots.  The tangents
+ * assume the snapshots are equally spaced in time.
  *
- *   m0 = wrap(xA - xPrev) / 2          — tangent at left endpoint
- *   m1 = wrap(xNext - xA) / 2          — tangent at right endpoint (4-snap)
- *      = wrap(xB   - xA)  / 2          — one-sided backward diff (3-snap only)
- *
- * Particles are matched by 64-bit ParticleID using a radix sort, making this
- * robust to the domain-decomposition reordering that SWIFT applies between
- * snapshots.  Only DM (type 1) particles are fully conserved; gas/star counts
- * vary.  The ptype_mask in cfg selects which types are rendered.
- *
- * Periodic boundary handling
- * --------------------------
- * Raw displacements xB-xA can be ~BoxSize for particles that crossed a
- * periodic boundary.  All displacements are wrapped into (-L/2, +L/2)
- * before use as tangents.  Interpolated positions are wrapped back into
- * [0, BoxSize) after the Hermite evaluation.
+ * Periodic boundaries
+ * -------------------
+ * Displacements between neighbouring snapshots are wrapped into (-L/2, +L/2]
+ * and interpolated positions are wrapped back into [0, L).
  */
 
 #include <stdio.h>
@@ -187,103 +175,103 @@ static int radix_sort_id_index(id_index_t *arr, long long n)
 }
 
 /*
- * reorder_by_id() — read positions for a snapshot, then reorder them
- * to match the ID ordering of the reference snapshot (snap_a / middle).
+ * sort_ids() — return the (ID, array index) pairs of a snapshot sorted by ID,
+ * or NULL on allocation failure.  The caller frees the result.
+ */
+static id_index_t *sort_ids(const uint64_t *ids, long long n)
+{
+    id_index_t *sorted = (id_index_t *)malloc(sizeof(id_index_t) * (n > 0 ? n : 1));
+    if (!sorted) {
+        fprintf(stderr, "sort_ids: malloc failed for %lld elements\n", n);
+        return NULL;
+    }
+    for (long long i = 0; i < n; i++) {
+        sorted[i].id  = ids[i];
+        sorted[i].idx = (uint32_t)i;
+    }
+    if (radix_sort_id_index(sorted, n) != 0) {
+        free(sorted);
+        return NULL;
+    }
+    return sorted;
+}
+
+/*
+ * read_and_match() — read a snapshot and reorder its positions to match the
+ * array ordering of the reference snapshot.
  *
  * Parameters:
  *   snap_root    — HDF5 file root path
- *   num_files    — number of distributed HDF5 files
- *   ref_ids      — sorted id_index_t array from the reference snapshot
- *   n_ref        — number of particles in reference
- *   BoxSize      — for periodic position wrapping of input positions
+ *   isHDF5       — passed to the filename resolver
+ *   ref_sorted   — sorted id_index_t array from the reference snapshot
+ *   n_ref        — number of particles in the reference
  *   x_out etc.   — pre-allocated output arrays, length n_ref
  *   n_matched    — set to the number of IDs found in both snapshots
  *
- * Particles present in the reference but absent in this snapshot
- * (e.g. converted gas particles) are left at position (0,0,0) and
- * ptype -1.  The caller should filter by ptype_mask.
+ * The whole snapshot is read on every task, because a particle need not sit at
+ * the same place in the file from one snapshot to the next.  The snapshot is
+ * sized from its own header: gas and star counts differ between outputs.
  *
- * Returns 0 on success, -1 on allocation failure.
+ * Particles present in the reference but absent in this snapshot
+ * (e.g. converted gas particles) get ptype -1.
+ *
+ * Returns 0 on success, -1 on failure.
  */
-static int reorder_by_id(const char    *snap_root,
-                         int            num_files,
-                         const id_index_t *ref_sorted,  /* sorted by ID */
-                         long long      n_ref,
-                         float         *x_out,
-                         float         *y_out,
-                         float         *z_out,
-                         int           *pt_out,
-                         long long     *n_matched)
+static int read_and_match(const char *snap_root, int isHDF5,
+                          const id_index_t *ref_sorted, long long n_ref,
+                          float *x_out, float *y_out, float *z_out,
+                          int *pt_out, long long *n_matched)
 {
-    /* ---- Read this snapshot's positions and IDs ---- */
-    long long nRead = 0;
+    char fname[1024] = "";
+    int  isDist = 0;
+    struct sim_info hdr;
+    long long npart_hdr = 0;
 
-    /* Allocate temporary position + ID arrays for this snapshot */
-    float    *xR = (float    *)malloc(sizeof(float)    * n_ref);
-    float    *yR = (float    *)malloc(sizeof(float)    * n_ref);
-    float    *zR = (float    *)malloc(sizeof(float)    * n_ref);
-    int      *ptR= (int      *)malloc(sizeof(int)      * n_ref);
-    uint64_t *idR= (uint64_t *)malloc(sizeof(uint64_t) * n_ref);
+    check_input_filenames(fname, (char *)snap_root, isHDF5, &isDist);
+    memset(&hdr, 0, sizeof(hdr));
+    read_hdf5_header(fname, &hdr, &npart_hdr);
+
+    long long n_snap  = count_header_particles(&hdr);
+    long long n_alloc = n_snap > 0 ? n_snap : 1;
+
+    float    *xR  = (float    *)malloc(sizeof(float)    * n_alloc);
+    float    *yR  = (float    *)malloc(sizeof(float)    * n_alloc);
+    float    *zR  = (float    *)malloc(sizeof(float)    * n_alloc);
+    int      *ptR = (int      *)malloc(sizeof(int)      * n_alloc);
+    uint64_t *idR = (uint64_t *)malloc(sizeof(uint64_t) * n_alloc);
+    id_index_t *sorted = NULL;
+    long long nRead = 0;
+    int status = -1;
 
     if (!xR || !yR || !zR || !ptR || !idR) {
-        fprintf(stderr, "reorder_by_id: malloc failed\n");
-        free(xR); free(yR); free(zR); free(ptR); free(idR);
-        return -1;
+        fprintf(stderr, "read_and_match: malloc failed\n");
+        goto done;
     }
 
-    /*
-     * read_particles_from_hdf5_ids_only() reads Coordinates + ParticleIDs
-     * only — no velocities — which is all reorder_by_id needs.
-     */
-    read_particles_from_hdf5(snap_root,
-                             xR, yR, zR,
-                             (unsigned long long *)idR,
-                             ptR,
-                             -1,      /* ptype_mask */
-                             &nRead);
+    if (read_particles_from_hdf5(snap_root, xR, yR, zR, NULL, NULL, NULL,
+                                 (unsigned long long *)idR, ptR,
+                                 hdr.NumFiles, 0, &nRead) != 0)
+        goto done;
 
-    /* ---- Sort this snapshot by ID ---- */
-    id_index_t *sorted = (id_index_t *)malloc(sizeof(id_index_t) * nRead);
-    if (!sorted) {
-        fprintf(stderr, "reorder_by_id: malloc failed for sort buffer\n");
-        free(xR); free(yR); free(zR); free(ptR); free(idR);
-        return -1;
-    }
-    for (long long i = 0; i < nRead; i++) {
-        sorted[i].id  = idR[i];
-        sorted[i].idx = (uint32_t)i;
-    }
-    free(idR);   /* no longer needed after packing into sorted[] */
+    sorted = sort_ids(idR, nRead);
+    if (!sorted) goto done;
 
-    if (radix_sort_id_index(sorted, nRead) != 0) {
-        free(xR); free(yR); free(zR); free(ptR); free(sorted);
-        return -1;
-    }
-
-    /* ---- Match against reference IDs and scatter to output ---- */
-    /*
-     * Both ref_sorted and sorted are now sorted by ID.
-     * Walk them with two pointers — O(n_ref + nRead).
-     */
     *n_matched = 0;
+    for (long long i = 0; i < n_ref; i++) {
+        x_out[i] = y_out[i] = z_out[i] = 0.0f;
+        pt_out[i] = -1;
+    }
 
-    /* Initialise output to sentinel values for unmatched particles */
-    memset(x_out,  0, sizeof(float) * n_ref);
-    memset(y_out,  0, sizeof(float) * n_ref);
-    memset(z_out,  0, sizeof(float) * n_ref);
-    for (long long i = 0; i < n_ref; i++) pt_out[i] = -1;
-
-    long long j = 0;   /* pointer into sorted (this snapshot) */
+    /* Both arrays are sorted by ID: walk them with two pointers. */
+    long long j = 0;
     for (long long i = 0; i < n_ref && j < nRead; i++) {
         uint64_t ref_id = ref_sorted[i].id;
 
-        /* Advance j until sorted[j].id >= ref_id */
         while (j < nRead && sorted[j].id < ref_id) j++;
 
         if (j < nRead && sorted[j].id == ref_id) {
             uint32_t src = sorted[j].idx;
-            /* ref_sorted[i].idx is the output position in the reference ordering */
-            uint32_t dst = ref_sorted[i].idx;
+            uint32_t dst = ref_sorted[i].idx;   /* reference array order */
             x_out[dst]  = xR[src];
             y_out[dst]  = yR[src];
             z_out[dst]  = zR[src];
@@ -291,11 +279,66 @@ static int reorder_by_id(const char    *snap_root,
             (*n_matched)++;
             j++;
         }
-        /* else: particle i exists in ref but not in this snap — leave as 0/-1 */
     }
 
-    free(xR); free(yR); free(zR); free(ptR); free(sorted);
+    if (ThisTask == 0) {
+        fprintf(stdout, "  matched %lld / %lld particles from %s\n",
+                *n_matched, n_ref, snap_root);
+        fflush(stdout);
+    }
+    status = 0;
+
+done:
+    free(xR); free(yR); free(zR); free(ptR); free(idR); free(sorted);
+    sim_info_free(&hdr);
+    return status;
+}
+
+/*
+ * read_reference() — read the left-endpoint snapshot (this task's share) into
+ * newly allocated arrays and return its sorted ID list.
+ */
+static int read_reference(const cli_args_t *cfg, const struct sim_info *header,
+                          float **x, float **y, float **z, int **ptype,
+                          id_index_t **ref_sorted, long long *nRead)
+{
+    long long NumPart = count_header_particles(header);
+
+    if (!cfg->isHDF5) {
+        fprintf(stderr, "Snapshot interpolation requires HDF5 input (-isHDF5)\n");
+        return -1;
+    }
+
+    if (alloc_particle_arrays(NumPart, x, y, z, ptype) != 0) return -1;
+
+    uint64_t *ids = (uint64_t *)malloc(sizeof(uint64_t) * NumPart);
+    if (!ids) {
+        fprintf(stderr, "read_reference: malloc failed for IDs\n");
+        goto fail;
+    }
+
+    if (ThisTask == 0) {
+        fprintf(stdout, "Reading snapshot A (reference): %s\n", cfg->snap_a);
+        fflush(stdout);
+    }
+
+    *nRead = 0;
+    if (read_particles_from_hdf5(cfg->snap_a, *x, *y, *z, NULL, NULL, NULL,
+                                 (unsigned long long *)ids, *ptype,
+                                 header->NumFiles, 1, nRead) != 0)
+        goto fail;
+
+    *ref_sorted = sort_ids(ids, *nRead);
+    if (!*ref_sorted) goto fail;
+
+    free(ids);
     return 0;
+
+fail:
+    free(ids);
+    free(*x); free(*y); free(*z); free(*ptype);
+    *x = *y = *z = NULL; *ptype = NULL;
+    return -1;
 }
 
 /* ================================================================== */
@@ -308,8 +351,9 @@ int load_snapshot_header(cli_args_t      *cfg,
                          char            *filename_out,
                          int             *isDistributed_out)
 {
-    const char *root = hermite_mode(cfg) ? cfg->snap_a : cfg->file_root;
-    check_input_filenames(filename_out, root, cfg->isHDF5, isDistributed_out);
+    const char *root = (hermite_mode(cfg) || hermite3_mode(cfg))
+                     ? cfg->snap_a : cfg->file_root;
+    check_input_filenames(filename_out, (char *)root, cfg->isHDF5, isDistributed_out);
 
     if (ThisTask == 0) {
         if (cfg->xcen > 0 || cfg->lbox > 0) {
@@ -399,14 +443,21 @@ int load_particles(const cli_args_t      *cfg,
 
     if (ThisTask == 0) { fprintf(stdout, "Reading particles...\n"); fflush(stdout); }
 
-    if (cfg->isHDF5)
-        read_particles_from_hdf5(cfg->file_root, *x, *y, *z,
-                                  NULL,           /* partid not needed here */
-                                  *ptype,
-                                  header->NumFiles, NumPartRead_out);
-    else
+    *NumPartRead_out = 0;
+    if (cfg->isHDF5) {
+        if (read_particles_from_hdf5(cfg->file_root, *x, *y, *z, vx, vy, vz,
+                                     NULL,        /* partid not needed here */
+                                     *ptype, header->NumFiles, 1,
+                                     NumPartRead_out) != 0) {
+            free(*x); free(*y); free(*z); free(*ptype);
+            free(vx); free(vy); free(vz);
+            *x = *y = *z = NULL; *ptype = NULL;
+            return -1;
+        }
+    } else {
         read_particles_from_gadget_binary(cfg->file_root, *x, *y, *z, *ptype,
                                            header->NumFiles, NumPartRead_out);
+    }
 
     fprintf(stdout, "NumPart: %llu\tNumPartRead: %llu\n",
             NumPart, *NumPartRead_out);
@@ -430,7 +481,7 @@ int load_particles(const cli_args_t      *cfg,
 }
 
 /* ================================================================== */
-/* load_particles_hermite — 2-snapshot, index-matched                  */
+/* load_particles_hermite — 2-snapshot, ID-matched, linear             */
 /* ================================================================== */
 
 int load_particles_hermite(const cli_args_t      *cfg,
@@ -441,160 +492,53 @@ int load_particles_hermite(const cli_args_t      *cfg,
                            int                  **ptype,
                            long long             *NumPartRead_out)
 {
-    long long NumPart = count_header_particles(header);
+    id_index_t *ref_sorted = NULL;
+    long long nReadA = 0;
 
-    float *xA = NULL, *yA = NULL, *zA = NULL;
+    /* Positions are interpolated in place in the snapshot A arrays */
+    if (read_reference(cfg, header, x, y, z, ptype, &ref_sorted, &nReadA) != 0)
+        return -1;
+
+    long long n_alloc = nReadA > 0 ? nReadA : 1;
     float *xB = NULL, *yB = NULL, *zB = NULL;
-    float *vxA = NULL, *vyA = NULL, *vzA = NULL;
-    float *vxB = NULL, *vyB = NULL, *vzB = NULL;
-    int   *ptA = NULL, *ptB = NULL;
+    int   *ptB = NULL;
+    long long nMatchB = 0;
 
-    if (alloc_particle_arrays(NumPart, &xA, &yA, &zA, &ptA) != 0) return -1;
-    if (alloc_velocity_arrays(NumPart, &vxA, &vyA, &vzA) != 0) {
-        free(xA); free(yA); free(zA); free(ptA); return -1;
-    }
-    if (alloc_particle_arrays(NumPart, &xB, &yB, &zB, &ptB) != 0) {
-        free(xA); free(yA); free(zA); free(ptA);
-        free(vxA); free(vyA); free(vzA); return -1;
-    }
-    if (alloc_velocity_arrays(NumPart, &vxB, &vyB, &vzB) != 0) {
-        free(xA); free(yA); free(zA); free(ptA);
-        free(vxA); free(vyA); free(vzA);
-        free(xB); free(yB); free(zB); free(ptB); return -1;
-    }
-    if (alloc_particle_arrays(NumPart, x, y, z, ptype) != 0) {
-        free(xA); free(yA); free(zA); free(ptA);
-        free(vxA); free(vyA); free(vzA);
-        free(xB); free(yB); free(zB); free(ptB); return -1;
-    }
-    // First read snapshot A
-    long long nReadA = 0, nReadB = 0;
-
-    uint64_t *idA = (uint64_t *)malloc(sizeof(uint64_t) * NumPart);
-    if (!idA) {
-        fprintf(stderr, "hermite3: malloc failed for idA\n");
+    if (alloc_particle_arrays(n_alloc, &xB, &yB, &zB, &ptB) != 0 ||
+        read_and_match(cfg->snap_b, cfg->isHDF5, ref_sorted, nReadA,
+                       xB, yB, zB, ptB, &nMatchB) != 0) {
+        free(ref_sorted);
+        free(xB); free(yB); free(zB); free(ptB);
+        free(*x); free(*y); free(*z); free(*ptype);
+        *x = *y = *z = NULL; *ptype = NULL;
         return -1;
     }
-    
-    if (ThisTask == 0) {
-        fprintf(stdout, "Reading snapshot A: %s\n", cfg->snap_a); fflush(stdout);
-    }
-    read_particles_from_hdf5(cfg->snap_a, xA, yA, zA,
-                              (unsigned long long *)idA,
-                              ptA,
-                              header->NumFiles, &nReadA);
+    free(ref_sorted);
 
-    /* Build and sort the reference id_index array */
-    id_index_t *ref_sorted = (id_index_t *)malloc(sizeof(id_index_t) * nReadA);
-    if (!ref_sorted) {
-        fprintf(stderr, "hermite3: malloc failed for ref_sorted\n");
-        free(idA); return -1;
-    }
-    for (long long i = 0; i < nReadA; i++) {
-        ref_sorted[i].id  = idA[i];
-        ref_sorted[i].idx = (uint32_t)i;
-    }
-    free(idA);
-    
-    if (ThisTask == 0) {
-        fprintf(stdout, "Sorting %lld particles by ID...\n", nReadA);
-        fflush(stdout);
-    }
-    if (radix_sort_id_index(ref_sorted, nReadA) != 0) {
-        free(ref_sorted); return -1;
-    }
-
-    // Now do snapshot B
-    struct sim_info headerB;
-    memset(&headerB, 0, sizeof(headerB));
-    long long NumPartB = 0;
-    char filenameB[256] = "";
-    int isDistB = 0;
-    check_input_filenames(filenameB, cfg->snap_b, cfg->isHDF5, &isDistB);
-    read_hdf5_header(filenameB, &headerB, &NumPartB);
-
-    if (NumPartB != NumPart)
-        fprintf(stderr,
-                "load_particles_hermite: particle count mismatch — "
-                "snap_a has %lld, snap_b has %lld\n", NumPart, NumPartB);
-
-    if (ThisTask == 0) {
-        fprintf(stdout, "Reading snapshot B: %s\n", cfg->snap_b); fflush(stdout);
-    }
-    
-    long long nMatchB = 0;
-    if (reorder_by_id(cfg->snap_b, headerB.NumFiles,
-                      ref_sorted, nReadA,
-                      xB, yB, zB, ptB, &nMatchB) != 0) {
-        free(ref_sorted); return -1;
-    }
-    
-    //*NumPartRead_out = (nReadA < nReadB) ? nReadA : nReadB;
-
-    *NumPartRead_out = nReadA;
-    
-    if (ThisTask == 0) {
-        fprintf(stdout, "  matched %lld / %lld particles from B\n",
-                nMatchB, nReadA);
-        fflush(stdout);
-    }
-    
-    if (ThisTask == 0) {
-        fprintf(stdout, "snap_a read: %lld  snap_b read: %lld\n", nReadA, nMatchB);
-        fflush(stdout);
-    }
-
-    /* Finite-difference tangents with periodic wrapping */
     float BoxSize = (float)header->BoxSize;
     float half    = 0.5f * BoxSize;
+    float t       = cfg->interp_frac;
 
-    /* Hermite basis polynomials */
-    float t  = cfg->interp_frac;
-    float t2 = t * t, t3 = t2 * t;
-    float h00 =  2.0f*t3 - 3.0f*t2 + 1.0f;
-    float h10 =       t3 - 2.0f*t2 + t;
-    float h01 = -2.0f*t3 + 3.0f*t2;
-    float h11 =       t3 -       t2;
-    
     if (ThisTask == 0) {
-        fprintf(stdout,
-                "Hermite: t=%.4f  h00=%.4f h10=%.4f h01=%.4f h11=%.4f\n",
-                t, h00, h10, h01, h11);
+        fprintf(stdout, "Linear interpolation between snapshots: t=%.4f\n", t);
         fflush(stdout);
     }
-    
-    for (long long k = 0; k < *NumPartRead_out; k++) {
-        if (ptB[k] == -1) {
-            (*x)[k] = xA[k];
-            (*y)[k] = yA[k];
-            (*z)[k] = zA[k];
-            (*ptype)[k] = ptA[k];
-            continue;
-        }
-        
-        float dx = wrap_disp(xB[k] - xA[k], half, BoxSize);
-        float xB_local = xA[k] + dx;
-        float px = h00*xA[k] + h10*dx + h01*xB_local + h11*dx;
-        (*x)[k] = wrap_pos(px, BoxSize);
-        
-        float dy = wrap_disp(yB[k] - yA[k], half, BoxSize);
-        float yB_local = yA[k] + dy;
-        float py = h00*yA[k] + h10*dy + h01*yB_local + h11*dy;
-        (*y)[k] = wrap_pos(py, BoxSize);
-        
-        float dz = wrap_disp(zB[k] - zA[k], half, BoxSize);
-        float zB_local = zA[k] + dz;
-        float pz = h00*zA[k] + h10*dz + h01*zB_local + h11*dz;
-        (*z)[k] = wrap_pos(pz, BoxSize);
-        
-        (*ptype)[k] = ptA[k];
+
+    /* Particles missing from B stay at their snapshot A position */
+    for (long long k = 0; k < nReadA; k++) {
+        if (ptB[k] == -1) continue;
+
+        float dx = wrap_disp(xB[k] - (*x)[k], half, BoxSize);
+        float dy = wrap_disp(yB[k] - (*y)[k], half, BoxSize);
+        float dz = wrap_disp(zB[k] - (*z)[k], half, BoxSize);
+
+        (*x)[k] = wrap_pos((*x)[k] + t * dx, BoxSize);
+        (*y)[k] = wrap_pos((*y)[k] + t * dy, BoxSize);
+        (*z)[k] = wrap_pos((*z)[k] + t * dz, BoxSize);
     }
 
-    free(xA);  free(yA);  free(zA);  free(ptA);
-    free(vxA); free(vyA); free(vzA);
-    free(xB);  free(yB);  free(zB);  free(ptB);
-    free(vxB); free(vyB); free(vzB);
-    sim_info_free(&headerB);
+    *NumPartRead_out = nReadA;
+    free(xB); free(yB); free(zB); free(ptB);
     return 0;
 }
 
@@ -603,24 +547,30 @@ int load_particles_hermite(const cli_args_t      *cfg,
 /* ================================================================== */
 
 /*
- * read_snap_header_only() — read header for an arbitrary snapshot path.
- * Used to get NumFiles for snap_prev / snap_next.
+ * One coordinate of the cubic Hermite curve from A to B.  Displacements are
+ * taken between neighbouring snapshots (so each can be wrapped periodically)
+ * and the curve is evaluated relative to the position in A.
+ *
+ *   m0 = (xB - xP) / 2   tangent at A   (xB - xA if P is missing)
+ *   m1 = (xN - xA) / 2   tangent at B   (xB - xA if N is missing)
  */
-static int read_snap_header_only(const char      *root,
-                                 int              isHDF5,
-                                 struct sim_info *hdr,
-                                 long long       *npart)
+static inline float catmull_coord(float a, float b, float p, float n,
+                                  int has_p, int has_n,
+                                  float h10, float h01, float h11,
+                                  float half, float BoxSize)
 {
-    char fname[512] = "";
-    int  isDist = 0;
-    check_input_filenames(fname, root, isHDF5, &isDist);
-    memset(hdr, 0, sizeof(*hdr));
-    *npart = 0;
-    if (isHDF5)
-        read_hdf5_header(fname, hdr, npart);
-    else
-        read_gadget_binary_header(fname, hdr, npart);
-    return 0;
+    float dB = wrap_disp(b - a, half, BoxSize);
+    float m0 = dB, m1 = dB;
+
+    if (has_p) {
+        float dP = wrap_disp(a - p, half, BoxSize);        /* A - P */
+        m0 = 0.5f * (dB + dP);
+    }
+    if (has_n) {
+        float dN = wrap_disp(n - b, half, BoxSize);        /* N - B */
+        m1 = 0.5f * (dB + dN);
+    }
+    return wrap_pos(a + h10 * m0 + h01 * dB + h11 * m1, BoxSize);
 }
 
 int load_particles_hermite3(const cli_args_t      *cfg,
@@ -636,38 +586,16 @@ int load_particles_hermite3(const cli_args_t      *cfg,
      *   P = snap_prev  (always required)
      *   A = snap_a     (left  endpoint of interpolation interval)
      *   B = snap_b     (right endpoint of interpolation interval)
-     *   N = snap_next  (optional; improves tangent at B)
+     *   N = snap_next  (optional; gives a centred tangent at B)
      *
-     * Tangents (Catmull-Rom):
-     *   m0 = wrap(xA - xP) / 2         at t=0 (left)
-     *   m1 = wrap(xN - xA) / 2         at t=1 (right, 4-snap)
-     *      = wrap(xB - xA) / 2         at t=1 (right, 3-snap fallback)
-     *
-     * Memory strategy:
-     *   1. Read A positions + IDs → sort A by ID → this is the reference order.
-     *   2. Read P positions + IDs → match to A order → free P IDs.
-     *   3. Read B positions + IDs → match to A order → free B IDs.
-     *   4. If snap_next: read N positions + IDs → match → free N IDs.
-     *   5. Compute tangents (in-place into reused arrays).
-     *   6. Hermite loop → output.
-     *
-     * Peak memory: 4 position arrays (xA,yA,zA, xP,yP,zP, xB,yB,zB, [xN,yN,zN])
-     *   + 1 ID array for the snapshot being read
-     *   + sort buffer (same size as ID array)
-     *   + ref_sorted array (id_index_t, 12 bytes/particle)
-     * For 16M particles: 4×3×16M×4 + 16M×8 + 16M×12 ≈ 896 MB.
-     * With snap_next: add another 3×16M×4 = 192 MB → ~1.1 GB total.
-     * On memory-constrained systems omit snap_next (3-snap mode).
+     * A is read first and its ordering is the reference; P, B and N are
+     * matched to it by ParticleID.  The result overwrites the A arrays.
      */
-
-    long long NumPart = count_header_particles(header);
-    float     BoxSize = (float)header->BoxSize;
-    float     half    = 0.5f * BoxSize;
-    int       has_next = (cfg->snap_next[0] != '\0');
+    int has_next = (cfg->snap_next[0] != '\0');
 
     if (ThisTask == 0) {
         fprintf(stdout,
-                "Catmull-Rom Hermite3: %s mode\n"
+                "Catmull-Rom interpolation: %s mode\n"
                 "  P=%s\n  A=%s\n  B=%s\n  N=%s\n",
                 has_next ? "4-snapshot" : "3-snapshot",
                 cfg->snap_prev, cfg->snap_a, cfg->snap_b,
@@ -675,316 +603,73 @@ int load_particles_hermite3(const cli_args_t      *cfg,
         fflush(stdout);
     }
 
-    /* ---- Allocate position arrays for all snapshots ---- */
+    id_index_t *ref_sorted = NULL;
+    long long nReadA = 0;
+    if (read_reference(cfg, header, x, y, z, ptype, &ref_sorted, &nReadA) != 0)
+        return -1;
+
+    long long n_alloc = nReadA > 0 ? nReadA : 1;
     float *xP = NULL, *yP = NULL, *zP = NULL;  int *ptP = NULL;
-    float *xA = NULL, *yA = NULL, *zA = NULL;  int *ptA = NULL;
     float *xB = NULL, *yB = NULL, *zB = NULL;  int *ptB = NULL;
     float *xN = NULL, *yN = NULL, *zN = NULL;  int *ptN = NULL;
+    long long nMatch = 0;
+    int status = -1;
 
-    /* Macro to free everything on error */
-#define FREE_ALL() do { \
-    free(xP); free(yP); free(zP); free(ptP); \
-    free(xA); free(yA); free(zA); free(ptA); \
-    free(xB); free(yB); free(zB); free(ptB); \
-    free(xN); free(yN); free(zN); free(ptN); \
-    } while(0)
+    if (alloc_particle_arrays(n_alloc, &xP, &yP, &zP, &ptP) != 0 ||
+        read_and_match(cfg->snap_prev, cfg->isHDF5, ref_sorted, nReadA,
+                       xP, yP, zP, ptP, &nMatch) != 0)
+        goto done;
 
-    if (alloc_particle_arrays(NumPart, &xA, &yA, &zA, &ptA) != 0) return -1;
-    if (alloc_particle_arrays(NumPart, &xP, &yP, &zP, &ptP) != 0) { FREE_ALL(); return -1; }
-    if (alloc_particle_arrays(NumPart, &xB, &yB, &zB, &ptB) != 0) { FREE_ALL(); return -1; }
-    if (has_next) {
-        if (alloc_particle_arrays(NumPart, &xN, &yN, &zN, &ptN) != 0) { FREE_ALL(); return -1; }
-    }
+    if (alloc_particle_arrays(n_alloc, &xB, &yB, &zB, &ptB) != 0 ||
+        read_and_match(cfg->snap_b, cfg->isHDF5, ref_sorted, nReadA,
+                       xB, yB, zB, ptB, &nMatch) != 0)
+        goto done;
 
-    /* Output arrays */
-    if (alloc_particle_arrays(NumPart, x, y, z, ptype) != 0) { FREE_ALL(); return -1; }
+    if (has_next &&
+        (alloc_particle_arrays(n_alloc, &xN, &yN, &zN, &ptN) != 0 ||
+         read_and_match(cfg->snap_next, cfg->isHDF5, ref_sorted, nReadA,
+                        xN, yN, zN, ptN, &nMatch) != 0))
+        goto done;
 
-    /* ----------------------------------------------------------------
-     * Step 1: Read snapshot A + IDs, sort by ID → reference ordering
-     * ---------------------------------------------------------------- */
-    if (ThisTask == 0) {
-        fprintf(stdout, "Reading snapshot A (reference): %s\n", cfg->snap_a);
-        fflush(stdout);
-    }
+    float BoxSize = (float)header->BoxSize;
+    float half    = 0.5f * BoxSize;
 
-    uint64_t *idA = (uint64_t *)malloc(sizeof(uint64_t) * NumPart);
-    if (!idA) {
-        fprintf(stderr, "hermite3: malloc failed for idA\n");
-        FREE_ALL(); return -1;
-    }
-
-    long long nReadA = 0;
-    
-    read_particles_from_hdf5(cfg->snap_a,
-                             xA, yA, zA,
-                             (unsigned long long *)idA,  /* Add this cast */
-                             ptA,
-                             header->NumFiles, &nReadA);
-//    read_particles_from_hdf5(cfg->snap_a,
-//                             xA, yA, zA,
-//                             idA, ptA,
-//                             header->NumFiles, &nReadA);
-
-    /* Build and sort the reference id_index array */
-    id_index_t *ref_sorted = (id_index_t *)malloc(sizeof(id_index_t) * nReadA);
-    if (!ref_sorted) {
-        fprintf(stderr, "hermite3: malloc failed for ref_sorted\n");
-        free(idA); FREE_ALL(); return -1;
-    }
-    for (long long i = 0; i < nReadA; i++) {
-        ref_sorted[i].id  = idA[i];
-        ref_sorted[i].idx = (uint32_t)i;
-    }
-    free(idA);
-
-    if (ThisTask == 0) {
-        fprintf(stdout, "Sorting %lld particles by ID...\n", nReadA);
-        fflush(stdout);
-    }
-    if (radix_sort_id_index(ref_sorted, nReadA) != 0) {
-        free(ref_sorted); FREE_ALL(); return -1;
-    }
-
-    /*
-     * ref_sorted now maps sorted-ID position → original array index in A.
-     * We need the inverse: for each position i in A's array, what is its
-     * rank in the sorted order?
-     *
-     * Actually we don't need the inverse.  reorder_by_id() uses ref_sorted
-     * to scatter other snapshots into A's original order (ref_sorted[i].idx
-     * is the destination index in A's array space).  xA itself is already in
-     * A's original order — we just need to verify it after the sort by
-     * accessing xA[ref_sorted[i].idx] for the i-th sorted particle.
-     * The Hermite loop runs over A's original index k, which is correct.
-     */
-
-    *NumPartRead_out = nReadA;
-
-    /* ----------------------------------------------------------------
-     * Step 2: Read P, match to A's order
-     * ---------------------------------------------------------------- */
-    if (ThisTask == 0) {
-        fprintf(stdout, "Reading snapshot P (prev): %s\n", cfg->snap_prev);
-        fflush(stdout);
-    }
-
-    struct sim_info hdrP;
-    long long npartP = 0;
-    read_snap_header_only(cfg->snap_prev, cfg->isHDF5, &hdrP, &npartP);
-
-    long long nMatchP = 0;
-    if (reorder_by_id(cfg->snap_prev, hdrP.NumFiles,
-                      ref_sorted, nReadA,
-                      xP, yP, zP, ptP, &nMatchP) != 0) {
-        free(ref_sorted); FREE_ALL(); return -1;
-    }
-    sim_info_free(&hdrP);
-
-    if (ThisTask == 0) {
-        fprintf(stdout, "  matched %lld / %lld particles from P\n",
-                nMatchP, nReadA);
-        fflush(stdout);
-    }
-
-    /* ----------------------------------------------------------------
-     * Step 3: Read B, match to A's order
-     * ---------------------------------------------------------------- */
-    if (ThisTask == 0) {
-        fprintf(stdout, "Reading snapshot B: %s\n", cfg->snap_b);
-        fflush(stdout);
-    }
-
-    struct sim_info hdrB;
-    long long npartB = 0;
-    read_snap_header_only(cfg->snap_b, cfg->isHDF5, &hdrB, &npartB);
-
-    long long nMatchB = 0;
-    if (reorder_by_id(cfg->snap_b, hdrB.NumFiles,
-                      ref_sorted, nReadA,
-                      xB, yB, zB, ptB, &nMatchB) != 0) {
-        free(ref_sorted); FREE_ALL(); return -1;
-    }
-    sim_info_free(&hdrB);
-
-    if (ThisTask == 0) {
-        fprintf(stdout, "  matched %lld / %lld particles from B\n",
-                nMatchB, nReadA);
-        fflush(stdout);
-    }
-
-    /* ----------------------------------------------------------------
-     * Step 4 (optional): Read N, match to A's order
-     * ---------------------------------------------------------------- */
-    if (has_next) {
-        if (ThisTask == 0) {
-            fprintf(stdout, "Reading snapshot N (next): %s\n", cfg->snap_next);
-            fflush(stdout);
-        }
-
-        struct sim_info hdrN;
-        long long npartN = 0;
-        read_snap_header_only(cfg->snap_next, cfg->isHDF5, &hdrN, &npartN);
-
-        long long nMatchN = 0;
-        if (reorder_by_id(cfg->snap_next, hdrN.NumFiles,
-                          ref_sorted, nReadA,
-                          xN, yN, zN, ptN, &nMatchN) != 0) {
-            free(ref_sorted); FREE_ALL(); return -1;
-        }
-        sim_info_free(&hdrN);
-
-        if (ThisTask == 0) {
-            fprintf(stdout, "  matched %lld / %lld particles from N\n",
-                    nMatchN, nReadA);
-            fflush(stdout);
-        }
-    }
-
-    /* ref_sorted no longer needed — free before the tangent/interp loop */
-    free(ref_sorted);
-
-    /* ----------------------------------------------------------------
-     * Step 5: Compute Catmull-Rom tangents
-     *
-     * We reuse the vxA/vyA/vzA and vxB/vyB/vzB names conceptually;
-     * to avoid extra allocations we compute tangents into xP/yP/zP
-     * (m0, tangent at A) and xN/yN/zN (m1, tangent at B) in-place,
-     * overwriting the raw positions which are no longer needed after
-     * this point.
-     *
-     * m0[k] = wrap(xA[k] - xP[k]) / 2
-     * m1[k] = wrap(xN[k] - xA[k]) / 2   (4-snap)
-     *       = wrap(xB[k] - xA[k]) / 2   (3-snap fallback)
-     *
-     * After this step:
-     *   xP/yP/zP  hold  m0  (tangent at left  endpoint A)
-     *   xN/yN/zN  hold  m1  (tangent at right endpoint B)
-     *   xA/yA/zA  hold positions of A  (unchanged)
-     *   xB/yB/zB  hold positions of B  (unchanged)
-     * ---------------------------------------------------------------- */
-    if (ThisTask == 0) {
-        fprintf(stdout, "Computing Catmull-Rom tangents...\n");
-        fflush(stdout);
-    }
-
-    long long nwx0=0, nwy0=0, nwz0=0;
-    long long nwx1=0, nwy1=0, nwz1=0;
-
-    for (long long k = 0; k < nReadA; k++) {
-        /* Tangent at A (m0): centred difference over [P, A] */
-        float dx0 = xA[k] - xP[k];
-        float dy0 = yA[k] - yP[k];
-        float dz0 = zA[k] - zP[k];
-        if (dx0 >  half) { dx0 -= BoxSize; nwx0++; }
-        else if (dx0 < -half) { dx0 += BoxSize; nwx0++; }
-        if (dy0 >  half) { dy0 -= BoxSize; nwy0++; }
-        else if (dy0 < -half) { dy0 += BoxSize; nwy0++; }
-        if (dz0 >  half) { dz0 -= BoxSize; nwz0++; }
-        else if (dz0 < -half) { dz0 += BoxSize; nwz0++; }
-        /* Store m0 in xP (overwrite — raw P positions no longer needed) */
-        xP[k] = dx0 * 0.5f;
-        yP[k] = dy0 * 0.5f;
-        zP[k] = dz0 * 0.5f;
-
-        /* Tangent at B (m1) */
-        float dx1, dy1, dz1;
-        if (has_next) {
-            /* 4-snap: centred difference over [A, N] */
-            dx1 = xN[k] - xA[k];
-            dy1 = yN[k] - yA[k];
-            dz1 = zN[k] - zA[k];
-        } else {
-            /* 3-snap: one-sided backward difference over [A, B] */
-            dx1 = xB[k] - xA[k];
-            dy1 = yB[k] - yA[k];
-            dz1 = zB[k] - zA[k];
-        }
-        if (dx1 >  half) { dx1 -= BoxSize; nwx1++; }
-        else if (dx1 < -half) { dx1 += BoxSize; nwx1++; }
-        if (dy1 >  half) { dy1 -= BoxSize; nwy1++; }
-        else if (dy1 < -half) { dy1 += BoxSize; nwy1++; }
-        if (dz1 >  half) { dz1 -= BoxSize; nwz1++; }
-        else if (dz1 < -half) { dz1 += BoxSize; nwz1++; }
-
-        if (has_next) {
-            /* Store m1 in xN (overwrite — raw N positions no longer needed) */
-            xN[k] = dx1 * 0.5f;
-            yN[k] = dy1 * 0.5f;
-            zN[k] = dz1 * 0.5f;
-        } else {
-            /*
-             * 3-snap: allocate xN/yN/zN now if not already done,
-             * or just reuse xB temporarily — but xB is still needed
-             * in the Hermite loop.  Safest: store m1 in a dedicated
-             * set.  We allocate it here on first use.
-             */
-            if (!xN) {
-                xN = (float *)malloc(sizeof(float) * nReadA);
-                yN = (float *)malloc(sizeof(float) * nReadA);
-                zN = (float *)malloc(sizeof(float) * nReadA);
-                if (!xN || !yN || !zN) {
-                    fprintf(stderr, "hermite3: malloc failed for m1 arrays\n");
-                    FREE_ALL(); return -1;
-                }
-            }
-            xN[k] = dx1 * 0.5f;
-            yN[k] = dy1 * 0.5f;
-            zN[k] = dz1 * 0.5f;
-        }
-    }
-
-    /* ptP/ptN no longer needed */
-    free(ptP); ptP = NULL;
-    if (ptN) { free(ptN); ptN = NULL; }
-
-    if (ThisTask == 0) {
-        fprintf(stdout,
-                "Wraps m0: x=%lld y=%lld z=%lld\n"
-                "Wraps m1: x=%lld y=%lld z=%lld\n",
-                nwx0, nwy0, nwz0, nwx1, nwy1, nwz1);
-        fflush(stdout);
-    }
-
-    /* ----------------------------------------------------------------
-     * Step 6: Hermite interpolation
-     *
-     * Arrays at this point:
-     *   xA/yA/zA  — positions of snapshot A
-     *   xB/yB/zB  — positions of snapshot B
-     *   xP/yP/zP  — tangent m0 at A  (= wrap(xA-xPrev)/2)
-     *   xN/yN/zN  — tangent m1 at B  (= wrap(xNext-xA)/2 or wrap(xB-xA)/2)
-     * ---------------------------------------------------------------- */
     float t  = cfg->interp_frac;
     float t2 = t * t, t3 = t2 * t;
-    float h00 =  2.0f*t3 - 3.0f*t2 + 1.0f;
     float h10 =       t3 - 2.0f*t2 + t;
     float h01 = -2.0f*t3 + 3.0f*t2;
     float h11 =       t3 -       t2;
 
     if (ThisTask == 0) {
-        fprintf(stdout,
-                "Catmull-Rom Hermite: t=%.4f\n"
-                "  h00=%.4f h10=%.4f h01=%.4f h11=%.4f\n",
-                t, h00, h10, h01, h11);
+        fprintf(stdout, "Catmull-Rom: t=%.4f\n", t);
         fflush(stdout);
     }
 
     for (long long k = 0; k < nReadA; k++) {
-        float px = h00*xA[k] + h10*xP[k] + h01*xB[k] + h11*xN[k];
-        float py = h00*yA[k] + h10*yP[k] + h01*yB[k] + h11*yN[k];
-        float pz = h00*zA[k] + h10*zP[k] + h01*zB[k] + h11*zN[k];
-        (*x)[k]     = wrap_pos(px, BoxSize);
-        (*y)[k]     = wrap_pos(py, BoxSize);
-        (*z)[k]     = wrap_pos(pz, BoxSize);
-        (*ptype)[k] = ptA[k];
+        if (ptB[k] == -1) continue;     /* gone by B: hold at A */
+
+        int has_p = (ptP[k] != -1);
+        int has_n = has_next && (ptN[k] != -1);
+
+        (*x)[k] = catmull_coord((*x)[k], xB[k], xP[k], has_next ? xN[k] : 0.0f,
+                                has_p, has_n, h10, h01, h11, half, BoxSize);
+        (*y)[k] = catmull_coord((*y)[k], yB[k], yP[k], has_next ? yN[k] : 0.0f,
+                                has_p, has_n, h10, h01, h11, half, BoxSize);
+        (*z)[k] = catmull_coord((*z)[k], zB[k], zP[k], has_next ? zN[k] : 0.0f,
+                                has_p, has_n, h10, h01, h11, half, BoxSize);
     }
 
-    /* Free everything */
-    free(xA); free(yA); free(zA); free(ptA);
-    free(xB); free(yB); free(zB); free(ptB);
-    free(xP); free(yP); free(zP);   /* m0 */
-    free(xN); free(yN); free(zN);   /* m1 */
+    *NumPartRead_out = nReadA;
+    status = 0;
 
-#undef FREE_ALL
-    return 0;
+done:
+    free(ref_sorted);
+    free(xP); free(yP); free(zP); free(ptP);
+    free(xB); free(yB); free(zB); free(ptB);
+    free(xN); free(yN); free(zN); free(ptN);
+    if (status != 0) {
+        free(*x); free(*y); free(*z); free(*ptype);
+        *x = *y = *z = NULL; *ptype = NULL;
+    }
+    return status;
 }

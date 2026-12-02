@@ -338,37 +338,26 @@ static long long deposit_cic_yrange(long long NumPart,
         float wz[2] = {1.0f - tz, tz};
 
         for (int dz = 0; dz < 2; dz++) {
+            /* The grid is summed along z, so depth never excludes a particle:
+             * clamp to the end slices (rotation can carry particles past them) */
             int jz = iz0 + dz;
-#ifdef NONPERIODIC
-            if (jz < 0 || jz >= depth) continue;
-#else
-            jz = (jz % depth + depth) % depth;
-#endif
-            /* Safety clamp: guard against jz still out of range after
-             * periodic wrap (e.g. iz0 < -depth) or missing -DNONPERIODIC */
-            if (jz < 0 || jz >= depth) continue;
+            if (jz < 0)          jz = 0;
+            if (jz > depth - 1)  jz = depth - 1;
             /* Grid is grid_height rows tall; row jy maps to grid row jy - y_base */
             size_t base_z = (size_t)jz * grid_height * lw;
             for (int dy = 0; dy < 2; dy++) {
+                /* Clip in the image plane: no wrap to the opposite edge */
                 int jy = iy0 + dy;
-#ifndef NONPERIODIC
-                jy = (jy + height) % height;
-#else
                 if (jy < 0 || jy >= height) continue;
-#endif
                 if (jy < y_lo || jy >= y_hi) continue;
-                
+
                 int jy_grid = jy - y_base;   /* index into strip grid */
                 if (jy_grid < 0 || jy_grid >= grid_height) continue;
                 size_t base_zy = base_z + (size_t)jy_grid * lw;
                 float  wzy     = wz[dz] * wy[dy];
                 for (int dx = 0; dx < 2; dx++) {
                     int jx = ix0 + dx;
-#ifdef NONPERIODIC
-                    jx = (jx % lw +lw) % lw;
-#else
                     if (jx < 0 || jx >= lw) continue;
-#endif
                     dens3d[base_zy + jx] += (grid_t)(wzy * wx[dx] * norm);
                     n_deposited++;
                 }
@@ -555,8 +544,7 @@ void smooth_to_mesh(long long NumPart, float *smoothing_length,
          * kernels are enormous (stencil ∝ h²) but they contribute negligible
          * signal after log-scaling because their local density is near zero.
          * Skipping them saves the bulk of the deposit time in simulations with
-         * large dynamic range.  The zero pixels they leave are filled by the
-         * inpainting pass in the render loop.
+         * large dynamic range, at the price of leaving their pixels empty.
          *
          * Default: skip particles with h > 16px (stencil > 33×33 = 1089 pixels).
          * Override at compile time: -DMAX_H_SKIP_PX=32 keeps more diffuse structure.

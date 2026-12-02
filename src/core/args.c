@@ -29,12 +29,29 @@ void cli_args_default(cli_args_t *args)
     args->rot_axis[2] = 1.0f;       /* z-axis */
     args->num_ngb     = 32;
     args->sph_eta     = 1.2f;
+    args->image_nx    = 1920;
+    args->image_ny    = 1080;
+    args->frame_last  = -1;         /* no upper limit */
 
     /* Hermite snapshot paths — all empty by default.
      * memset above zeroes snap_prev/snap_a/snap_b/snap_next,
      * so hermite_mode() and hermite3_mode() both return 0. */
 
     render_config_default(&args->rcfg);
+}
+
+/* ------------------------------------------------------------------ */
+/* Particle type selection (non-static so config.c can call it)        */
+/* ------------------------------------------------------------------ */
+
+void select_ptype(cli_args_t *args, int type)
+{
+    if (type < 0 || type >= (int)(sizeof(int) * 8)) return;
+    if (!args->ptype_explicit) {
+        args->ptype_mask     = 0;
+        args->ptype_explicit = 1;
+    }
+    args->ptype_mask |= (1 << type);
 }
 
 /* ------------------------------------------------------------------ */
@@ -138,25 +155,18 @@ int parse_args(int argc, char *argv[], cli_args_t *args)
         }
 
         /* ---- Particle type selection ---- */
-        else if (strcmp(argv[i], "-all_types") == 0)
-            args->ptype_mask = -1;
-        else if (strcmp(argv[i], "-gas") == 0) {
-            if (args->ptype_mask == (1 << 1)) args->ptype_mask = 0;
-            args->ptype_mask |= (1 << 0);
+        else if (strcmp(argv[i], "-all_types") == 0) {
+            args->ptype_mask     = -1;
+            args->ptype_explicit = 1;
         }
+        else if (strcmp(argv[i], "-gas") == 0)
+            select_ptype(args, 0);
         else if (strcmp(argv[i], "-dark_matter") == 0)
-            args->ptype_mask |= (1 << 1);
-        else if (strcmp(argv[i], "-stars") == 0) {
-            if (args->ptype_mask == (1 << 1)) args->ptype_mask = 0;
-            args->ptype_mask |= (1 << 4);
-        }
-        else if (strcmp(argv[i], "-ptype") == 0) {
-            int t = atoi(argv[++i]);
-            if (t >= 0 && t < (int)(sizeof(int) * 8)) {
-                if (args->ptype_mask == (1 << 1)) args->ptype_mask = 0;
-                args->ptype_mask |= (1 << t);
-            }
-        }
+            select_ptype(args, 1);
+        else if (strcmp(argv[i], "-stars") == 0)
+            select_ptype(args, 4);
+        else if (strcmp(argv[i], "-ptype") == 0)
+            select_ptype(args, atoi(argv[++i]));
 
         /* ---- Scene presets ---- */
         else if (strcmp(argv[i], "-scene") == 0)
@@ -216,6 +226,35 @@ int parse_args(int argc, char *argv[], cli_args_t *args)
         /* ---- 3-D grid ---- */
         else if (strcmp(argv[i], "-ngrid_z") == 0)
             args->ngrid_z = atoi(argv[++i]);
+
+        /* ---- Layers mode ---- */
+        else if (strcmp(argv[i], "-layers") == 0)
+            snprintf(args->layers_file, sizeof(args->layers_file),
+                     "%s", argv[++i]);
+        else if (strcmp(argv[i], "-image_size") == 0) {
+            if (sscanf(argv[++i], "%d,%d", &args->image_nx, &args->image_ny) != 2)
+                fprintf(stderr, "image_size expects nx,ny\n");
+        }
+        else if (strcmp(argv[i], "-depth") == 0)
+            args->depth = atof(argv[++i]);
+        else if (strcmp(argv[i], "-spin") == 0)
+            args->spin = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "-tilt") == 0)
+            args->tilt = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "-layer_ngb") == 0)
+            args->layer_ngb = atoi(argv[++i]);
+        else if (strcmp(argv[i], "-gas_support") == 0)
+            args->gas_support = atof(argv[++i]);
+        else if (strcmp(argv[i], "-camera") == 0)
+            snprintf(args->camera_file, sizeof(args->camera_file),
+                     "%s", argv[++i]);
+        else if (strcmp(argv[i], "-sphere") == 0)
+            args->sphere = atof(argv[++i]);
+        else if (strcmp(argv[i], "-frames") == 0) {
+            if (sscanf(argv[++i], "%d,%d",
+                       &args->frame_first, &args->frame_last) != 2)
+                fprintf(stderr, "frames expects first,last\n");
+        }
 
         else
             fprintf(stderr, "Warning: unknown argument '%s' — ignored\n", argv[i]);

@@ -50,6 +50,29 @@ static inline float d2d_lookup(float q2)
 #define MAX_H_DEPOSIT_PX 8
 #endif
 
+/* Below this h (in pixels) sampling the kernel at pixel centres no longer sums
+ * to one, so the weights are normalised explicitly. */
+#define SMALL_H_PX 2.0f
+
+/*
+ * Sum of the sampled kernel over every pixel centre in the support, whether or
+ * not the pixel is on the image or belongs to this thread, so that all threads
+ * agree and flux falling outside the image stays outside it.
+ */
+static float d2d_stencil_sum(float px, float py, float h_inv, int dn)
+{
+    int cx = (int)floorf(px), cy = (int)floorf(py);
+    float sum = 0.0f;
+    for (int iy = cy - dn; iy <= cy + dn; iy++) {
+        float dy = ((float)iy + 0.5f - py) * h_inv;
+        for (int ix = cx - dn; ix <= cx + dn; ix++) {
+            float dx = ((float)ix + 0.5f - px) * h_inv;
+            sum += d2d_lookup(dx*dx + dy*dy);
+        }
+    }
+    return sum * h_inv * h_inv;
+}
+
 long long deposit_sph_2d(long long n_packed,
                           const deposit_particle_t *particles,
                           int full_width, int height,
@@ -93,6 +116,22 @@ long long deposit_sph_2d(long long n_packed,
             int dnxy = (int)ceilf(sup);
             float h_inv = 1.0f / dh_px;
             float norm  = h_inv * h_inv;
+
+            if (dh_px < SMALL_H_PX) {
+                float sum = d2d_stencil_sum(px, py, h_inv, dnxy);
+                if (sum > 0.0f) {
+                    norm /= sum;
+                } else {
+                    /* Kernel misses every pixel centre: give the whole
+                     * particle to the pixel that contains it */
+                    int jx = (int)floorf(px), jy = (int)floorf(py);
+                    if (jx >= 0 && jx < full_width && jy >= y_lo && jy < y_hi) {
+                        local[(size_t)(jy - y_lo) * full_width + jx] += 1.0f;
+                        n_deposited++;
+                    }
+                    continue;
+                }
+            }
 
             int iy0 = (int)py - dnxy; if (iy0 < y_lo) iy0 = y_lo;
             int iy1 = (int)py + dnxy + 1; if (iy1 > y_hi) iy1 = y_hi;

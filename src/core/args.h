@@ -71,6 +71,7 @@ typedef struct {
 
     /* ----- Particle selection ----- */
     int ptype_mask;             /* -ptype / -gas / -dark_matter / -stars / -all_types */
+    int ptype_explicit;         /* set once any type has been requested */
 
     /* ----- Colour / opacity ----- */
     render_config_t rcfg;       /* -colormap, -opacity_*, -vmin/vmax, -scene, … */
@@ -89,6 +90,17 @@ typedef struct {
     /* ----- 3-D grid ----- */
     int ngrid_z;                /* -ngrid_z N */
 
+    /* ----- Layers mode (see src/layers/layers.h) ----- */
+    char   layers_file[512];    /* -layers <out.hdf5>; enables the mode     */
+    int    image_nx, image_ny;  /* -image_size nx,ny                        */
+    double depth;               /* -depth: line-of-sight depth (0 = lbox)   */
+    float  spin, tilt;          /* -spin, -tilt: degrees about y, then x    */
+    int    layer_ngb;           /* -layer_ngb N (0 = default per type)      */
+    double gas_support;         /* -gas_support F: gas kernel / cell radius (0 = 2.5) */
+    char   camera_file[512];    /* -camera <file>: one view per line        */
+    double sphere;              /* -sphere: spherical cut radius (0 = off)  */
+    int    frame_first, frame_last;  /* -frames a,b: subset of the path     */
+
 } cli_args_t;
 
 /* ------------------------------------------------------------------ */
@@ -98,6 +110,10 @@ typedef struct {
 void cli_args_default(cli_args_t *args);
 int  parse_args(int argc, char *argv[], cli_args_t *args);
 void apply_scene_preset(cli_args_t *args, const char *scene);
+
+/* Add particle type `type` to the selection.  The first explicit request
+ * replaces the default; later ones accumulate, in any order. */
+void select_ptype(cli_args_t *args, int type);
 
 /* ------------------------------------------------------------------ */
 /* Mode predicates                                                      */
