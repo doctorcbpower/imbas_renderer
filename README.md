@@ -1,4 +1,4 @@
-![Imbas Banner](https://github.com/doctorcbpower/render_image/blob/master/imbas_banner.jpg)
+![Imbas Banner](imbas_banner.jpg)
 
 Imbas (n.) /'imbəs/ — Old Irish for "inspiration" - is a rendering engine for transforming raw astrophysical simulation data into high-fidelity visual maps. It reads particle snapshots in Gadget binary or HDF5 format (e.g. GADGET4, SWIFT, Arepo) and produces PNG images with full control over colourmap, opacity, density scaling, and SPH kernel smoothing. It supports single-frame renders, zoom sequences, and rotation animations, as well as interpolations between frames. It is parallelised with OpenMP and optionally MPI.
 
@@ -15,6 +15,8 @@ Imbas (n.) /'imbəs/ — Old Irish for "inspiration" - is a rendering engine for
 - **Auto-levelling** — percentile-based vmin/vmax with optional frame-to-frame locking for animations
 - **Scene presets** — cluster, scattered, filament
 - **Animation support** — zoom sequences and rotation sequences with Rodrigues rotation
+- **Snapshot interpolation** — particles matched by ID between 2, 3 or 4 snapshots, moving in straight lines or Catmull-Rom curves
+- **Layers mode** — writes physical grids (mass surface density, plus temperature for gas or velocity dispersion for dark matter and stars) with per-type adaptive smoothing, for TNG-style colouring in Python, including camera-path movies; reads Gadget, Arepo and SWIFT snapshots
 - **Multi-particle-type support** — gas, dark matter, stars, or any bitmask combination
 - **OpenMP parallelism** — deposit and neighbour search scale across all available cores
 - **MPI parallelism** — x-slab decomposition for distributed-memory clusters
@@ -31,6 +33,8 @@ Imbas (n.) /'imbəs/ — Old Irish for "inspiration" - is a rendering engine for
 | libyaml | YAML configuration file parsing |
 | OpenMP | Shared-memory parallelism (optional) |
 | MPI | Distributed-memory parallelism (optional) |
+| Python 3 with numpy, h5py, matplotlib | `tools/colour_layers.py` and `tools/render_flight.py` (optional) |
+| ffmpeg | Encoding movies (optional) |
 
 On macOS with Homebrew: `brew install gcc hdf5 libpng libyaml`
 
@@ -38,7 +42,7 @@ On macOS with Homebrew: `brew install gcc hdf5 libpng libyaml`
 
 ## Building
 
-Set the `SYSTEM` variable to match your platform, then:
+Set the `SYSTEM` variable to match your platform, then (the binary is `imbas_renderer`):
 
 ```bash
 make clean && make
@@ -52,7 +56,7 @@ On `MacBook` and `MacPro` the compiler defaults to Homebrew `gcc-15` (also under
 
 ### Compile-time options
 
-Set these in the `OPT` lines in the makefile or pass on the command line:
+Set these as `OPT += ...` lines in `Config.mk`, or copy it to your own file and build with `make CONFIG=my.mk`. Passing `OPT=...` on the command line replaces every line in `Config.mk`, so it must list all the options you need.
 
 | Flag | Description |
 |------|-------------|
@@ -69,22 +73,16 @@ Set these in the `OPT` lines in the makefile or pass on the command line:
 | `-DIMAGE_DIMENSIONY=N` | Output image height in pixels (default 768) |
 | `-DCIC_STRIP_HEIGHT=N` | CIC strip height in rows (default 64); set to 0 for original monolithic allocation |
 
-### Recommended compiler flags
+### Compiler flags
 
-Add these to `OPTS` in the makefile for best performance:
-
-```makefile
-OPTS += -O3 -ffast-math
-```
-
-`-O3 -ffast-math` gives 20–40% speedup on the deposit inner loops by enabling vectorisation and floating-point reassociation. Safe for rendering — small floating-point differences are visually imperceptible.
+`-O3 -ffast-math` is already in the Makefile's `CFLAGS`. It gives a 20–40% speedup on the deposit inner loops by enabling vectorisation and floating-point reassociation, at the price of small floating-point differences, which are far below anything visible in an image.
 
 ---
 
 ## Usage
 
 ```
-./render_image [-config <file.yaml>] -input <snapshot> -output <prefix> [options]
+./imbas_renderer [-config <file.yaml>] -input <snapshot> -output <prefix> [options]
 ```
 
 ### Configuration files
@@ -93,15 +91,15 @@ All parameters can be set in a YAML file and overridden on the command line. Thi
 
 ```bash
 # Use a YAML file alone
-./render_image -config cluster_run.yaml
+./imbas_renderer -config cluster_run.yaml
 
 # YAML baseline with a CLI override (CLI always wins)
-./render_image -config cluster_run.yaml -itmax 1 -output debug/frame
+./imbas_renderer -config cluster_run.yaml -itmax 1 -output debug/frame
 ```
 
 **Precedence order:** compiled defaults → YAML file → command-line flags.
 
-Every YAML key is the CLI flag name without the leading `-`. A fully annotated template is provided in `render.yaml`. A minimal example:
+Every YAML key is the CLI flag name without the leading `-`. A fully annotated template is provided in `config.yml`. A minimal example:
 
 ```yaml
 input:       snapshot_122
@@ -213,7 +211,7 @@ Output frames are named `<prefix>.NNNN.png`.
 ### Single cluster image
 
 ```bash
-./render_image \
+./imbas_renderer \
     -input snapshot_122 -output cluster \
     -isHDF5 -xc 56.18 -yc 43.35 -zc 49.13 -lbox 0.2 \
     -dark_matter -scene cluster \
@@ -223,7 +221,7 @@ Output frames are named `<prefix>.NNNN.png`.
 ### Large volume render
 
 ```bash
-./render_image \
+./imbas_renderer \
     -input snapshot_122 -output volume \
     -isHDF5 -xc 56.18 -yc 43.35 -zc 49.13 -lbox 1.0 \
     -dark_matter -colormap plasma \
@@ -233,17 +231,23 @@ Output frames are named `<prefix>.NNNN.png`.
 
 ### 4K or 8K movie frame (CIC mode)
 
-Compile with the desired resolution and tiled strip support:
+Compile with the desired resolution and tiled strip support. Put the options in a file of their own, here `Config4k.mk`:
+
+```makefile
+OPT += -DCIC
+OPT += -DCIC_STRIP_HEIGHT=64
+OPT += -DIMAGE_DIMENSIONX=4096
+OPT += -DIMAGE_DIMENSIONY=4096
+```
 
 ```bash
-make clean && make OPTS="-O3 -ffast-math -DCIC -DNONPERIODIC -DENABLE_OPENMP \
-    -DIMAGE_DIMENSIONX=4096 -DIMAGE_DIMENSIONY=4096 -DCIC_STRIP_HEIGHT=64"
+make clean && make CONFIG=Config4k.mk
 ```
 
 Then render:
 
 ```bash
-./render_image \
+./imbas_renderer \
     -input snapshot_122 -output frames_4k \
     -isHDF5 -xc 56.18 -yc 43.35 -zc 49.13 -lbox 1.0 \
     -dark_matter -colormap magma -ngrid_z 128 \
@@ -256,7 +260,7 @@ Peak RAM with `CIC_STRIP_HEIGHT=64`: 134 MB at 4K×4K×128, 268 MB at 8K×8K×12
 ### 36-frame rotation animation
 
 ```bash
-./render_image \
+./imbas_renderer \
     -input snapshot_122 -output frames \
     -isHDF5 -xc 56.18 -yc 43.35 -zc 49.13 -lbox 0.2 \
     -dark_matter -scene cluster \
@@ -269,7 +273,7 @@ ffmpeg -framerate 24 -i frames.%04d.png -c:v libx264 -pix_fmt yuv420p rotation.m
 ### Zoom sequence
 
 ```bash
-./render_image \
+./imbas_renderer \
     -input snapshot_122 -output zoom \
     -isHDF5 -xc 56.18 -yc 43.35 -zc 49.13 -lbox 2.0 \
     -dark_matter -scene cluster \
@@ -355,12 +359,12 @@ Limits: HDF5 only, one snapshot (no time interpolation), one MPI task (OpenMP is
 | `render_image.c` | Main entry point and render loop — configuration, orchestration, rotation/zoom logic |
 | `args.c` | CLI argument struct (`cli_args_t`), defaults, and parser |
 | `config.c` | YAML configuration file loader; merges into `cli_args_t` |
-| `load_particles.c` | Snapshot header reading, particle I/O, and velocity interpolation |
+| `load_particles.c` | Snapshot header reading, particle I/O, ID-matched interpolation between snapshots (linear and Catmull-Rom) and velocity extrapolation from one snapshot |
 | `compute_smoothing.c` | Adaptive smoothing length computation; wraps the `KERNEL_SMOOTHING` ifdef |
 | `postprocess.c` | Per-frame density map post-processing: noise floor zeroing |
 | `io.c` | Low-level HDF5 and Gadget binary snapshot reader |
 | `find_neighbours.c` | Smoothing length computation — O(N) density-grid estimator and exact KNN; disk caching |
-| `flat_kd_tree.h` | Header-only flat-array kd-tree for exact KNN search |
+| `flat_kd_tree.h` | Header-only flat-array kd-tree for exact KNN search, including a search that returns neighbour indices |
 | `deposit_sph_2d.c` | Direct 2D SPH kernel projection (separate translation unit for compiler inlining) |
 | `smooth_to_mesh.c` | Density field construction — SPH 2D deposit or tiled CIC 3D deposit + projection |
 | `kernels.c` | Cubic spline kernel and 2D projected kernel; lookup tables |
@@ -370,7 +374,7 @@ Limits: HDF5 only, one snapshot (no time interpolation), one MPI task (OpenMP is
 | `walk_tree.c` | Octree traversal functions |
 | `split_across_tasks.c` | MPI x-slab decomposition |
 | `header.c` | Global state definitions (ThisTask, NTask, slab boundaries) |
-| `layers.c` | Layers mode: physical-quantity grids with per-type adaptive smoothing |
+| `layers.c` | Layers mode: physical-quantity grids with per-type adaptive smoothing, SWIFT and Arepo input, camera paths |
 | `write_to_ppm.c` | PNG output with colormap, opacity, and background compositing |
 
 ### Header files
@@ -383,21 +387,34 @@ The headers are split into focused modules to minimise recompilation when indivi
 | `config.h` | `load_yaml_config()` — reads a YAML file into `cli_args_t` |
 | `load_particles.h` | `load_snapshot_header()`, `load_particles()` |
 | `compute_smoothing.h` | `compute_smoothing_lengths()` |
-| `postprocess.h` | `postprocess_frame()`, `NOISE_FLOOR_FRACTION`, `MAX_FILL_PASSES` |
+| `postprocess.h` | `postprocess_frame()`, `NOISE_FLOOR_FRACTION` |
 | `types.h` | All POD structs and constants (`sim_info`, tree nodes, `ngb_buf_t`, `deposit_particle_t`, `pixel_t`, etc.) |
 | `globals.h` | `extern` globals only (`ThisTask`, `NTask`, `slab_x_lo/hi`, `SnapFormat`) |
 | `tree.h` | Octree build and walk function prototypes |
 | `kernels.h` | SPH kernel function prototypes |
-| `io.h` | Snapshot reader prototypes; `sim_info_alloc/free`; `ngb_buf_alloc/free` |
+| `io.h` | Snapshot reader prototypes (`read_particles_from_hdf5()` can also read velocities); `sim_info_alloc/free`; `ngb_buf_alloc/free` |
 | `render.h` | Rendering pipeline prototypes (`smooth_to_mesh`, `deposit_sph_2d`, `write_to_png_ex`, etc.) |
 | `colormap.h` | `render_config_t`, palette and opacity enums, colormap API |
+| `layers.h` | `render_layers()` — entry point of layers mode |
 | `header.h` | Compatibility umbrella — includes all of the above; existing code using `#include "header.h"` continues to work unchanged |
+
+---
+
+## Tools
+
+| File | Purpose |
+|------|---------|
+| `tools/render_sequence.sh` | Renders interpolated animations across a list of snapshots; see `tools/README.md` |
+| `tools/snapshots.txt` | Example snapshot list for `render_sequence.sh` |
+| `tools/colour_layers.py` | Colours the grids written by layers mode, as density or density with a second quantity as hue; `--overlay` adds layers on top |
+| `tools/render_flight.py` | Renders a layers-mode camera path in chunks, colours the frames in parallel and encodes the movie |
+| `tools/get_snap_dt.py` | Computes `snap_dt` for `-interp_frac` velocity extrapolation. It assumes the Gadget/Arepo velocity convention (stored = peculiar / sqrt(a)); SWIFT stores peculiar velocities, so check the units before using it with SWIFT |
 
 ---
 
 ## Performance notes
 
-Typical timings on a 4-core Apple M2 with `-O3 -ffast-math`:
+Timings measured on a 4-core Apple M2 with an earlier version of the code, before OpenMP was enabled in the default build. They have not been re-measured:
 
 | Step | 768×768 | 4096×4096 |
 |------|---------|-----------|
@@ -408,9 +425,19 @@ Typical timings on a 4-core Apple M2 with `-O3 -ffast-math`:
 | CIC tiled deposit | ~3s | ~50s |
 | PNG write | <0.1s | ~1s |
 
-The SPH deposit is memory-bandwidth limited. For 4K/8K movies CIC mode is strongly recommended — it is substantially faster and the difference in visual quality is imperceptible at large scales.
+The SPH deposit is memory-bandwidth limited. For 4K/8K movies CIC mode is much faster, but it deposits each particle on only a couple of pixels, so it looks grainy wherever particles are sparse. For smooth images use the SPH deposit or layers mode.
 
 Smoothing lengths are stable between frames of a rotation animation, so the cache (`-sph_cache`) eliminates the neighbour search cost entirely after the first frame.
+
+### Layers mode timings
+
+Measured on an 8-core Mac with 16 GB of memory, including reading the snapshot:
+
+| Render | Particles used | Time |
+|--------|----------------|------|
+| Arepo halo, 3840×2160, 32 neighbours | 0.9 million | 1.6 s |
+| Same, next frame of a camera path | — | about 0.4 s |
+| SWIFT full-box slab, 4096×4096 | 32 million (with periodic images) | about 40 s, 2.1 GB peak |
 
 ### CIC strip memory usage
 
@@ -440,7 +467,14 @@ The smoothing length cap is expressed in physical units relative to a 768px refe
 
 ## Custom colourmap
 
-Pass a text file with one `R G B` triplet per line (values 0–255, 256 lines) via `-colormap_file <path>` combined with `-colormap custom`.
+Pass a text file via `-colormap_file <path>` together with `-colormap custom`. Each line holds four numbers, `position r g b`, with every value between 0 and 1 and positions increasing; the colour is interpolated linearly between stops. Lines starting with `#` are ignored, and at least two stops are needed.
+
+```
+0.00 0.000 0.000 0.000
+0.40 0.055 0.140 0.330
+0.70 0.560 0.270 0.560
+1.00 1.000 0.975 0.900
+```
 
 ---
 
@@ -462,7 +496,7 @@ vmins, vmaxs = [], []
 
 for snap in snapshots:
     result = subprocess.run([
-        "./render_image", "-input", snap, "-output", "/tmp/probe",
+        "./imbas_renderer", "-input", snap, "-output", "/tmp/probe",
         "-isHDF5", "-xc", "56.18", "-yc", "43.35", "-zc", "49.13",
         "-lbox", "0.5", "-dark_matter", "-itmax", "1"
     ], capture_output=True, text=True)
@@ -479,7 +513,7 @@ global_vmax = sorted(vmaxs)[-len(vmaxs) // 20]   # 95th percentile
 # Render full sequence with fixed scale
 for i, snap in enumerate(snapshots):
     subprocess.run([
-        "./render_image", "-input", snap,
+        "./imbas_renderer", "-input", snap,
         "-output", f"frame_{i:04d}",
         "-isHDF5", "-xc", "56.18", "-yc", "43.35", "-zc", "49.13",
         "-lbox", "0.5", "-dark_matter", "-colormap", "magma",
@@ -490,7 +524,7 @@ for i, snap in enumerate(snapshots):
 
 **Fixing positional jumps — interpolating between snapshots**
 
-Set the snapshot paths (YAML or command line) and `itmax`; frame times run from t = 0 at `snap_a` to t = 1 at `snap_b`. Particles are matched by `ParticleID`, so this needs HDF5 input. A particle with no match in `snap_b` stays at its `snap_a` position.
+Set the snapshot paths (`snap_a`, `snap_b`, `snap_prev`, `snap_next` in the YAML file, or `-snap_a` and so on on the command line) and `itmax`; frame times run from t = 0 at `snap_a` to t = 1 at `snap_b`. Particles are matched by `ParticleID`, so this needs HDF5 input. A particle with no match in `snap_b` stays at its `snap_a` position.
 
 | Keys set | Motion |
 |----------|--------|
@@ -506,7 +540,7 @@ The `-interp_frac` flag shifts particle positions forward by `interp_frac × sna
 
 ```bash
 # Single interpolated frame: half-way between snapshot_122 and snapshot_123
-./render_image -input snapshot_122 -output frame_half \
+./imbas_renderer -input snapshot_122 -output frame_half \
     -isHDF5 -xc 56.18 -yc 43.35 -zc 49.13 -lbox 0.5 \
     -dark_matter -colormap magma \
     -no_auto_levels -vmin 0.1 -vmax 3.5 \
@@ -526,7 +560,7 @@ If `-snap_dt` is omitted, velocities are used as raw offsets scaled only by `int
 N=10
 for i in $(seq 0 $N); do
     FRAC=$(python3 -c "print($i / $N)")
-    ./render_image -input snapshot_122 \
+    ./imbas_renderer -input snapshot_122 \
         -output "interp_${i}" \
         -isHDF5 -xc 56.18 -yc 43.35 -zc 49.13 -lbox 0.5 \
         -dark_matter -colormap magma \
@@ -548,7 +582,7 @@ for snap in snapshots:
     for i in range(n_interp):
         frac = i / n_interp
         subprocess.run([
-            "./render_image", "-input", snap,
+            "./imbas_renderer", "-input", snap,
             "-output", f"movie_{frame:05d}",
             "-isHDF5", "-xc", "56.18", "-yc", "43.35", "-zc", "49.13",
             "-lbox", "0.5", "-dark_matter", "-colormap", "magma",
