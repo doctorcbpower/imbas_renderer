@@ -173,6 +173,7 @@ static int apply_kv(cli_args_t *args, const char *key, const char *val)
     else if (strcmp(key, "spin") == 0)      args->spin      = (float)atof(val);
     else if (strcmp(key, "tilt") == 0)      args->tilt      = (float)atof(val);
     else if (strcmp(key, "layer_ngb") == 0) args->layer_ngb = atoi(val);
+    else if (strcmp(key, "gas_support") == 0) args->gas_support = atof(val);
     else if (strcmp(key, "camera") == 0)
         snprintf(args->camera_file, sizeof(args->camera_file), "%s", val);
     else if (strcmp(key, "sphere") == 0)    args->sphere    = atof(val);

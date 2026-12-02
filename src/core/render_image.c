@@ -125,6 +125,7 @@ static void print_usage(const char *prog)
         "  [-depth <val>]          Line-of-sight depth (default lbox)\n"
         "  [-spin <deg>] [-tilt <deg>]  View rotation about y, then x\n"
         "  [-layer_ngb <N>]        Neighbours (default 32 stars, 64 others)\n"
+        "  [-gas_support <F>]      Arepo gas kernel radius in cell radii (default 2.5)\n"
         "  [-camera <file>]        Lines of: frame spin tilt width [lo hi]\n"
         "  [-frames first,last]    Render only these camera frames\n"
         "  [-sphere <radius>]      Spherical cut instead of the depth slab\n"

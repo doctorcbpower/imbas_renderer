@@ -299,12 +299,23 @@ python3 tools/colour_layers.py halo.hdf5 --supersample 2 \
 | `-image_size nx,ny` | Grid size (default 1920,1080); pixels are square and `-lbox` is the image width |
 | `-depth <val>` | Line-of-sight depth (default `lbox`) |
 | `-spin <deg>`, `-tilt <deg>` | Rotate about y, then about x |
+| `-gas_support <F>` | Arepo gas kernel radius in cell radii (default 2.5, the temet value). Raise it to about 4 if the mesh shows through as stripes in voids |
 | `-layer_ngb <N>` | Neighbours for smoothing and dispersion (default 32 for stars, 64 otherwise); fewer is sharper and noisier |
 | `-sphere <radius>` | Keep a sphere about the centre instead of a depth slab |
 | `-camera <file>` | Render one grid file per line of a camera path |
 | `-frames first,last` | Render only these frames of the path |
 
 The kernel support radius for gas is 1.83 times the SWIFT smoothing length when the file has one, else 2.5 cell radii when `Density` is present, else the distance to the 32nd neighbour. Other types use the distance to the N-th neighbour. These follow the [temet](https://github.com/dnelson/temet) conventions. No `-DKERNEL_SMOOTHING` build is needed.
+
+`colour_layers.py --overlay` adds further layers on top in linear light, for example the stars over a gas image:
+
+```bash
+python3 tools/colour_layers.py gas_and_dm.hdf5 --layer gas --supersample 2 \
+    --density-range 5.6 8.4 --q-range 2.5 4.1 --gamma 0.8 \
+    --overlay stars.hdf5:stars --overlay-range 5.6 8.6 --overlay-gain 1.15 -o halo.png
+```
+
+An overlay is a layer of the same file (`--overlay stars`) or of a second one (`--overlay FILE:stars`), which is useful because `-layer_ngb` applies to every type in a run and a sparse stellar population wants fewer neighbours. The script refuses overlays rendered with a different image size, centre, width, spin or tilt. Overlays use `--overlay-cmap` (default `afmhot`) and, unless `--overlay-range` is given, the base layer's density limits. Camera-path movies do not support overlays.
 
 Kernels wider than 16 pixels are deposited on coarser grids and interpolated up, so no kernel is capped and close-ups stay fast.
 

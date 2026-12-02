@@ -8,6 +8,10 @@ Two styles:
              or log10 temperature for gas), brightness from log10 surface
              density
 
+--overlay adds more layers on top in linear light, for example the stars of a
+gas image.  Name a layer of the same file, or FILE:LAYER to take it from a
+second grid file (useful when the layers need different neighbour counts).
+
 Surface densities are physical Msun/kpc^2 when the grid file carries the
 snapshot units, otherwise code units.  Pass fixed --density-range and
 --q-range values to give several images the same scale; without them the
@@ -44,7 +48,8 @@ HUES = LinearSegmentedColormap.from_list("hues", [
 
 def surface_density_factor(attrs):
     """Factor from code mass per code length^2 to physical Msun/kpc^2."""
-    h = float(attrs["h_in_units"])      # 1/h in masses and lengths (1 for SWIFT)
+    # 1/h in masses and lengths (1 for SWIFT); older grid files call it HubbleParam
+    h = float(attrs["h_in_units"] if "h_in_units" in attrs else attrs["HubbleParam"])
     a = float(attrs["Time"])
     length = float(attrs["UnitLength_in_cm"])
     mass = float(attrs["UnitMass_in_g"])
@@ -69,14 +74,11 @@ def stretch(values, limits):
     return np.clip((values - lo) / (hi - lo), 0.0, 1.0)
 
 
-def colour(path, layer="dm", style="composite", density_range=None,
-           q_range=None, cmap=None, gamma=1.3, supersample=1):
-    """Colour one grid file.
+GEOMETRY_ATTRS = ("centre", "width", "height", "spin", "tilt")
 
-    Returns (rgb, density_range, q_range), where rgb is an (ny, nx, 3) array in
-    [0, 1] ready to save and the ranges are those actually used.  A density
-    range stored in the file (from a camera path) applies when none is given.
-    """
+
+def read_layer(path, layer, supersample):
+    """Grids and unit factor of one layer, downsampled by `supersample`."""
     with h5py.File(path, "r") as f:
         if layer not in f:
             sys.exit(f"no layer '{layer}' in {path}; "
@@ -87,20 +89,28 @@ def colour(path, layer="dm", style="composite", density_range=None,
         if isinstance(quantity, bytes):
             quantity = quantity.decode()
         factor, unit = surface_density_factor(f.attrs)
-        if density_range is None and "density_range" in f.attrs:
-            density_range = f.attrs["density_range"]
+        data = dict(
+            path=path, layer=layer, quantity=quantity, factor=factor,
+            mass=downsample(mass, max(supersample, 1)),
+            mass_q=downsample(mass_q, max(supersample, 1)),
+            file_range=(f.attrs["density_range"]
+                        if "density_range" in f.attrs else None),
+            geometry={k: np.atleast_1d(f.attrs[k]) for k in GEOMETRY_ATTRS
+                      if k in f.attrs})
+    return data
 
-    n = max(supersample, 1)
-    mass = downsample(mass, n)
-    mass_q = downsample(mass_q, n)
 
+def shade(data, style, density_range, q_range, cmap, gamma):
+    """Colour one layer.  Returns (rgb, filled mask, density_range, q_range)."""
+    mass, mass_q = data["mass"], data["mass_q"]
     filled = mass > 0
+    if density_range is None:
+        density_range = data["file_range"]
     if not filled.any():
-        # a legitimate frame of a camera path that looks at empty space
-        return np.zeros(mass.shape + (3,)), density_range, q_range
+        return np.zeros(mass.shape + (3,)), filled, density_range, q_range
 
     log_sigma = np.full(mass.shape, -np.inf)
-    log_sigma[filled] = np.log10(mass[filled] * factor)
+    log_sigma[filled] = np.log10(mass[filled] * data["factor"])
     if density_range is None:
         density_range = np.percentile(log_sigma[filled], [2.0, 99.98])
     level = stretch(np.where(filled, log_sigma, density_range[0]), density_range)
@@ -108,7 +118,7 @@ def colour(path, layer="dm", style="composite", density_range=None,
     if style == "density":
         rgb = colormaps[cmap or "magma"](level)[..., :3]
     else:
-        if quantity == "none":
+        if data["quantity"] == "none":
             sys.exit("this layer has no second quantity; use --style density")
         q = np.zeros(mass.shape)
         q[filled] = mass_q[filled] / mass[filled]
@@ -123,6 +133,46 @@ def colour(path, layer="dm", style="composite", density_range=None,
         # let the densest cores run towards white
         core = np.clip((level - 0.82) / 0.18, 0.0, 1.0)[..., None] ** 2
         rgb = rgb + core * (1.0 - rgb)
+    return rgb, filled, density_range, q_range
+
+
+def check_same_view(base, other):
+    """An overlay only makes sense if it looks at the same place."""
+    if base["mass"].shape != other["mass"].shape:
+        sys.exit(f"overlay {other['path']}:{other['layer']} has a different "
+                 f"image size {other['mass'].shape} (base {base['mass'].shape})")
+    for key in GEOMETRY_ATTRS:
+        if key in base["geometry"] and key in other["geometry"] and not np.allclose(
+                base["geometry"][key], other["geometry"][key], rtol=1e-6, atol=1e-9):
+            sys.exit(f"overlay {other['path']}:{other['layer']} was rendered "
+                     f"with a different {key}: {other['geometry'][key]} "
+                     f"(base {base['geometry'][key]})")
+
+
+def colour(path, layer="dm", style="composite", density_range=None,
+           q_range=None, cmap=None, gamma=1.3, supersample=1, overlays=()):
+    """Colour one grid file.
+
+    Returns (rgb, density_range, q_range), where rgb is an (ny, nx, 3) array in
+    [0, 1] ready to save and the ranges are those actually used.  A density
+    range stored in the file (from a camera path) applies when none is given.
+
+    Each overlay is a dict with keys layer, path (None: the same file), cmap,
+    density_range (None: the base layer's) and gain.  Overlays are shaded in the
+    density style and added to the base image in linear light.
+    """
+    base = read_layer(path, layer, supersample)
+    rgb, filled, density_range, q_range = shade(
+        base, style, density_range, q_range, cmap, gamma)
+
+    for ov in overlays:
+        other = read_layer(ov.get("path") or path, ov["layer"], supersample)
+        check_same_view(base, other)
+        o_rgb, o_filled, _, _ = shade(
+            other, "density", ov.get("density_range") or density_range, None,
+            ov.get("cmap") or "afmhot", 1.0)
+        rgb = rgb + ov.get("gain", 1.0) * o_rgb
+        filled = filled | o_filled
 
     # dither before 8-bit quantisation to avoid banding in smooth gradients
     noise = np.random.default_rng(1).uniform(-0.5, 0.5, rgb.shape) / 255.0
@@ -147,11 +197,28 @@ def main():
                     help="brightness exponent in composite style (default 1.3)")
     ap.add_argument("--supersample", type=int, default=1,
                     help="average NxN grid cells into each pixel")
+    ap.add_argument("--overlay", action="append", default=[], metavar="[FILE:]LAYER",
+                    help="add another layer on top, in linear light (repeatable); "
+                    "FILE is a second grid file, which must show the same view")
+    ap.add_argument("--overlay-cmap", default="afmhot",
+                    help="colormap of the overlays (default afmhot)")
+    ap.add_argument("--overlay-range", nargs=2, type=float, metavar=("LO", "HI"),
+                    help="log10 surface density limits of the overlays "
+                    "(default: those of the base layer)")
+    ap.add_argument("--overlay-gain", type=float, default=1.0,
+                    help="brightness of the overlays (default 1)")
     args = ap.parse_args()
+
+    overlays = []
+    for spec in args.overlay:
+        other, _, layer = spec.rpartition(":")
+        overlays.append(dict(path=other or None, layer=layer,
+                             cmap=args.overlay_cmap, gain=args.overlay_gain,
+                             density_range=args.overlay_range))
 
     rgb, d_range, q_range = colour(
         args.grids, args.layer, args.style, args.density_range, args.q_range,
-        args.cmap, args.gamma, args.supersample)
+        args.cmap, args.gamma, args.supersample, overlays)
     if d_range is not None:
         print(f"log10 surface density limits: {d_range[0]:.3f} {d_range[1]:.3f}")
     if args.style == "composite" and q_range is not None:

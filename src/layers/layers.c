@@ -77,6 +77,7 @@ typedef struct {
     double h_in_units;             /* lengths and masses carry 1/h (Gadget/
                                       Arepo: HubbleParam), else 1 (SWIFT) */
     double unit_length, unit_mass, unit_velocity;   /* cgs; 0 if unknown */
+    double gas_factor;             /* Arepo gas: kernel radius / cell radius */
 } snap_info_t;
 
 /* Which particles to keep: a sphere about the centre, or a box (|d_k| <= half[k]) */
@@ -423,7 +424,7 @@ static int load_type(const char *root, const snap_info_t *info, int type,
                     if (hsml)
                         p->radius[j] = (float)(SWIFT_SUPPORT * hsml[i]);
                     else if (rho && rho[i] > 0.0f)
-                        p->radius[j] = (float)(GAS_CELL_FACTOR *
+                        p->radius[j] = (float)(info->gas_factor *
                                        cbrt(3.0 * m / (4.0 * M_PI * rho[i])));
                 }
                 p->q[j] = 0.0f;
@@ -1004,6 +1005,7 @@ int render_layers(const cli_args_t *cfg)
 
     snap_info_t info;
     if (read_snap_info(cfg->file_root, &info) != 0) return 1;
+    info.gas_factor = cfg->gas_support > 0 ? cfg->gas_support : GAS_CELL_FACTOR;
 
     int use_camera = (cfg->camera_file[0] != '\0');
 

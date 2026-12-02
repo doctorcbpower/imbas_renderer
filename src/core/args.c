@@ -243,6 +243,8 @@ int parse_args(int argc, char *argv[], cli_args_t *args)
             args->tilt = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "-layer_ngb") == 0)
             args->layer_ngb = atoi(argv[++i]);
+        else if (strcmp(argv[i], "-gas_support") == 0)
+            args->gas_support = atof(argv[++i]);
         else if (strcmp(argv[i], "-camera") == 0)
             snprintf(args->camera_file, sizeof(args->camera_file),
                      "%s", argv[++i]);
