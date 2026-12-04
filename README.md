@@ -19,7 +19,7 @@ Imbas (n.) /'imbəs/ — Old Irish for "inspiration" - is a rendering engine for
 - **Layers mode** — writes physical grids (mass surface density, plus temperature for gas or velocity dispersion for dark matter and stars) with per-type adaptive smoothing, for TNG-style colouring in Python, including camera-path movies; reads Gadget, Arepo and SWIFT snapshots
 - **Multi-particle-type support** — gas, dark matter, stars, or any bitmask combination
 - **OpenMP parallelism** — deposit and neighbour search scale across all available cores
-- **MPI parallelism** — x-slab decomposition for distributed-memory clusters
+- **MPI parallelism** — each task reads a share of the particles and the images are summed (kernel-smoothing builds redistribute into x-slabs first)
 
 ---
 

@@ -203,7 +203,10 @@ static int frame_load(frame_t *f, const cli_args_t *cfg,
         if (cfg->subsample > 1) subsample_particles(f, cfg->subsample);
     }
 
-#ifdef ENABLE_MPI
+    /* CIC deposits add up in any order, so each task keeps the particles it
+     * read and the images are summed.  Only kernel smoothing needs spatial
+     * neighbours on the same task. */
+#if defined(ENABLE_MPI) && defined(KERNEL_SMOOTHING)
     split_across_tasks_as_slabs(&f->x, &f->y, &f->z, &f->n,
                                 cfg->xcen, cfg->ycen, cfg->zcen,
                                 (float)cfg->lbox, (float)header->BoxSize);
