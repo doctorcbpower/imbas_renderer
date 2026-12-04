@@ -154,7 +154,7 @@ typedef struct {
 static void frame_free(frame_t *f)
 {
     free(f->x);  free(f->y);  free(f->z);  free(f->ptype);
-    free(f->rx); free(f->ry); free(f->rz);
+    if (f->rx != f->x) { free(f->rx); free(f->ry); free(f->rz); }
     free(f->smoothing_length);
     memset(f, 0, sizeof(*f));
 }
@@ -194,26 +194,33 @@ static int frame_load(frame_t *f, const cli_args_t *cfg,
                                 &f->ptype, &n_read);
     if (status != 0) return -1;
 
-    select_particles(f->x, f->y, f->z, f->ptype, header->BoxSize, n_read,
-                     cfg->xcen, cfg->ycen, cfg->zcen, cfg->lbox,
-                     cfg->ptype_mask, &f->n);
-
-    if (cfg->subsample > 1) subsample_particles(f, cfg->subsample);
+    if (cfg->isHDF5 && !hermite_mode(cfg) && !hermite3_mode(cfg)) {
+        f->n = n_read;          /* selected and subsampled while reading */
+    } else {
+        select_particles(f->x, f->y, f->z, f->ptype, header->BoxSize, n_read,
+                         cfg->xcen, cfg->ycen, cfg->zcen, cfg->lbox,
+                         cfg->ptype_mask, &f->n);
+        if (cfg->subsample > 1) subsample_particles(f, cfg->subsample);
+    }
 
 #ifdef ENABLE_MPI
-    split_across_tasks_as_slabs(f->x, f->y, f->z, &f->n,
+    split_across_tasks_as_slabs(&f->x, &f->y, &f->z, &f->n,
                                 cfg->xcen, cfg->ycen, cfg->zcen,
                                 (float)cfg->lbox, (float)header->BoxSize);
     MPI_Barrier(MPI_COMM_WORLD);
 #endif
 
-    size_t bytes = (size_t)(f->n > 0 ? f->n : 1) * sizeof(float);
-    f->rx = (float *)malloc(bytes);
-    f->ry = (float *)malloc(bytes);
-    f->rz = (float *)malloc(bytes);
-    if (!f->rx || !f->ry || !f->rz) {
-        fprintf(stderr, "malloc failed for rotation buffers\n");
-        return -1;
+    if (cfg->rot_dangle == 0.0f) {
+        f->rx = f->x;  f->ry = f->y;  f->rz = f->z;   /* no copy needed */
+    } else {
+        size_t bytes = (size_t)(f->n > 0 ? f->n : 1) * sizeof(float);
+        f->rx = (float *)malloc(bytes);
+        f->ry = (float *)malloc(bytes);
+        f->rz = (float *)malloc(bytes);
+        if (!f->rx || !f->ry || !f->rz) {
+            fprintf(stderr, "malloc failed for rotation buffers\n");
+            return -1;
+        }
     }
 
     if (f->n > 0) {
@@ -339,14 +346,25 @@ int main(int argc, char *argv[])
 
     if (cfg.dry_run) {
         if (ThisTask == 0) {
-            long long total = 0;
-            for (int t = 0; t < header.num_types; t++) total += header.nall[t];
-            /* positions, types and rotated copies; interpolation holds more */
-            double gb = (double)total * 28.0 / NTask / 1e9;
+            long long total = 0, wanted = 0;
+            for (int t = 0; t < header.num_types; t++) {
+                total += header.nall[t];
+                if (cfg.ptype_mask == -1 || (cfg.ptype_mask & (1 << t)))
+                    wanted += header.nall[t];
+            }
+            /* assumes particles spread evenly through the box */
+            double frac = cfg.lbox / header.BoxSize;
+            frac = frac < 1.0 ? frac * frac * frac : 1.0;
+            int whole = hermite_mode(&cfg) || hermite3_mode(&cfg) || !cfg.isHDF5;
+            double kept = whole ? (double)total
+                                : (double)wanted * frac / cfg.subsample;
+            double bytes = cfg.rot_dangle != 0.0f ? 28.0 : 16.0;
             printf("Image: %d x %d pixels\n", width, height);
-            printf("Particles in snapshot: %lld\n", total);
-            printf("Particle arrays: at least %.3g GB per task "
-                   "(%d task(s))\n", gb, NTask);
+            printf("Particles in snapshot: %lld (requested types: %lld)\n",
+                   total, wanted);
+            printf("Particle memory: roughly %.3g GB per task (%d task(s)), "
+                   "more while reading%s\n", kept * bytes / NTask / 1e9, NTask,
+                   whole ? "; this mode reads whole snapshots" : "");
             printf("Dry run: settings and input files are OK.\n");
         }
         stop(0);
@@ -415,6 +433,7 @@ int main(int argc, char *argv[])
             }
         }
 
+        if (frame.rx != frame.x)
         rotate_particles(frame.x, frame.y, frame.z,
                          frame.rx, frame.ry, frame.rz, frame.n,
                          xc, yc, zc, cfg.rot_axis, cfg.rot_dangle, iter);
