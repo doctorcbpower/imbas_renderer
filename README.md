@@ -2,6 +2,10 @@
 
 Imbas (n.) /'imbəs/ — Old Irish for "inspiration" - is a rendering engine for transforming raw astrophysical simulation data into high-fidelity visual maps. It reads particle snapshots in Gadget binary or HDF5 format (e.g. GADGET4, SWIFT, Arepo) and produces PNG images with full control over colourmap, opacity, density scaling, and SPH kernel smoothing. It supports single-frame renders, zoom sequences, and rotation animations, as well as interpolations between frames. It is parallelised with OpenMP and optionally MPI.
 
+![Dark matter halo rendered with layers mode](images/halo_layers_composite.jpg)
+
+*Dark matter in a halo from a cosmological zoom simulation at z = 0, rendered with [layers mode](#layers-mode-physical-quantities). Brightness shows projected surface density and hue the local velocity dispersion, from blue (low) to red (high); the densest centre tends to white.*
+
 ---
 
 ## Features
@@ -670,3 +674,13 @@ This produces a movie with `n_snapshots × n_interp` frames. Particles move smoo
 **Limitations of velocity extrapolation**
 
 The interpolation is first-order (straight-line motion), which is accurate for small `interp_frac` values but breaks down near strong interactions or mergers where the velocity field changes rapidly within a snapshot interval. For cosmological dark matter simulations with `n_interp = 10` the result is visually seamless. Reduce `n_interp` or increase `snap_dt` if you see unphysical particle trajectories.
+
+---
+
+## Citation
+
+If you use imbas in your work, please cite it using the metadata in [CITATION.cff](CITATION.cff) (GitHub's "Cite this repository" button reads this file).
+
+## Licence
+
+imbas is released under the [MIT License](LICENSE).
