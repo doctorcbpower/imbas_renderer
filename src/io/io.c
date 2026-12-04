@@ -37,14 +37,11 @@ void check_input_filenames(char *filename, char *buffer, int isHDF5,
             sprintf(filename, "%s.0", buffer);
 
         if ((infile = fopen(filename, "r")) == NULL) {
-            if (ThisTask == 0) {
-                fprintf(stdout, "Error: cannot find input file\n");
-                fflush(stdout);
-            }
+            fprintf(stderr, "Error: cannot find input file '%s'\n", buffer);
 #ifdef ENABLE_MPI
-            MPI_Finalize();
+            MPI_Abort(MPI_COMM_WORLD, 1);
 #endif
-            exit(0);
+            exit(1);
         } else {
             fclose(infile);
             *isDistributed = 1;

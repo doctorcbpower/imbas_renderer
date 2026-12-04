@@ -50,7 +50,31 @@ make clean && make
 make SYSTEM=Setonix
 ```
 
-Supported platform targets: `MacBook`, `MacPro`, `OzSTAR`, `Setonix`, `Naranjo`, `Magnus`.
+Supported platform targets: `MacBook`, `MacPro`, `OzSTAR`, `Setonix`. On `Setonix` and `OzSTAR` the library locations can be overridden with `PNG_HOME`, `YAML_HOME` and `HDF5_HOME`.
+
+### Running on Setonix
+
+`scripts/setonix/` holds a build script and Slurm job scripts. Check the module names and library paths before first use.
+
+```bash
+PNG_HOME=$MYSOFTWARE scripts/setonix/build.sh
+sbatch --account=<project> scripts/setonix/render_image.sbatch my.yml
+```
+
+For a snapshot sequence, find the colour levels once, then render the intervals as a job array (here 4 snapshots, so intervals 0-2):
+
+```bash
+sbatch --account=<project> scripts/setonix/render_sequence.sbatch base.yml snapshots.txt frames --probe-only
+sbatch --account=<project> --dependency=afterok:<jobid> --array=0-2 \
+    scripts/setonix/render_sequence.sbatch base.yml snapshots.txt frames
+```
+
+For a layers-mode camera path (Python with numpy, h5py and matplotlib; set `VENV` to a virtual environment):
+
+```bash
+sbatch --account=<project> --export=ALL,VENV=$MYSOFTWARE/venv scripts/setonix/render_flight.sbatch \
+    camera.txt flight -- -isHDF5 -dark_matter -xc 28.47 -yc 23.90 -zc 23.38 -input snap_062
+```
 
 On `MacBook` and `MacPro` the compiler defaults to Homebrew `gcc-15` (also under `mpicc`), because Apple clang does not accept `-fopenmp`. Set `CC` to use a different one. In `Config.mk`, keep comments off the `ENABLE_OPENMP` and `ENABLE_MPI` lines.
 
@@ -99,6 +123,8 @@ All parameters can be set in a YAML file and overridden on the command line. Thi
 
 **Precedence order:** compiled defaults → YAML file → command-line flags.
 
+Unknown options, bad values, missing snapshots and a config file that cannot be read stop the run with a non-zero exit status before particles are loaded. Each run writes its resolved settings to `<output>.params.yml` (`<layers file>.params.yml` in layers mode), which `-config` accepts.
+
 Every YAML key is the CLI flag name without the leading `-`. A fully annotated template is provided in `config.yml`. A minimal example:
 
 ```yaml
@@ -127,6 +153,15 @@ sph_cache:   snap122.hcache
 |------|-------------|
 | `-input <file>` | Snapshot root path (without `.hdf5` extension) |
 | `-output <file>` | Output image filename root |
+| `-lbox <val>` | Side length of view volume (optional with `-camera`) |
+
+### Run control
+
+| Flag | Description |
+|------|-------------|
+| `-image_size nx,ny` | Image size in pixels (default: `IMAGE_DIMENSIONX/Y` at compile time; 1920,1080 in layers mode) |
+| `-subsample <N>` | Keep every Nth particle, for quick previews; colour levels from a preview do not carry over to a full render. Not in layers mode |
+| `-dry_run` | Check settings and input files, print them, and stop |
 
 ### Particle selection
 

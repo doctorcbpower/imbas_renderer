@@ -162,7 +162,7 @@ void write_to_ppm(char *image_file, int width, int height,
 /*            to [0,1] set cfg->log_scale=0, cfg->vmin=0, cfg->vmax=1. */
 /* ------------------------------------------------------------------ */
 
-void write_to_png_ex(const char *image_file, int width, int height,
+int write_to_png_ex(const char *image_file, int width, int height,
                       const float *data, const render_config_t *cfg)
 {
     int i, j;
@@ -170,7 +170,7 @@ void write_to_png_ex(const char *image_file, int width, int height,
     uint8_t *rgba = (uint8_t *)malloc((size_t)width * height * 4);
     if (!rgba) {
         fprintf(stderr, "write_to_png_ex: out of memory\n");
-        return;
+        return -1;
     }
 
     /*
@@ -222,10 +222,12 @@ void write_to_png_ex(const char *image_file, int width, int height,
         }
     }
 
-    if (save_png_to_file_rgba(rgba, width, height, image_file) != 0)
+    int status = save_png_to_file_rgba(rgba, width, height, image_file);
+    if (status != 0)
         fprintf(stderr, "write_to_png_ex: failed to write '%s'\n", image_file);
 
     free(rgba);
+    return status;
 }
 
 /* ------------------------------------------------------------------ */
