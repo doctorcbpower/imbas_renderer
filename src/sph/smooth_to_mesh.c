@@ -409,10 +409,9 @@ void smooth_to_mesh(long long NumPart, float *smoothing_length,
         x0_vox = (int)floorf((slab_x_lo[ThisTask] - xc) * vox_inv_x + 0.5f * width);
         x1_vox = (int)ceilf ((slab_x_hi[ThisTask] - xc) * vox_inv_x + 0.5f * width);
     } else {
-        /* Fallback: equal-width slabs */
-        int slab_vox = width / NTask;
-        x0_vox = ThisTask * slab_vox;
-        x1_vox = x0_vox + slab_vox;
+        /* No decomposition: this task's particles can fall anywhere */
+        x0_vox = 0;
+        x1_vox = width;
     }
     if (x0_vox < 0)      x0_vox = 0;
     if (x1_vox > width)  x1_vox = width;
