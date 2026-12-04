@@ -24,6 +24,7 @@
  *   (neither)        → load_particles()            single snapshot
  */
 
+#include <stdio.h>
 #include "colormap.h"   /* render_config_t */
 
 typedef struct {
@@ -90,6 +91,11 @@ typedef struct {
     /* ----- 3-D grid ----- */
     int ngrid_z;                /* -ngrid_z N */
 
+    /* ----- Run control ----- */
+    int  subsample;             /* -subsample N: keep every Nth particle */
+    int  dry_run;               /* -dry_run: report and stop */
+    char colormap_file[512];    /* -colormap_file, kept for provenance */
+
     /* ----- Layers mode (see src/layers/layers.h) ----- */
     char   layers_file[512];    /* -layers <out.hdf5>; enables the mode     */
     int    image_nx, image_ny;  /* -image_size nx,ny                        */
@@ -109,7 +115,13 @@ typedef struct {
 
 void cli_args_default(cli_args_t *args);
 int  parse_args(int argc, char *argv[], cli_args_t *args);
-void apply_scene_preset(cli_args_t *args, const char *scene);
+int  apply_scene_preset(cli_args_t *args, const char *scene);
+
+/* Set one option by name (a CLI flag without '-', or a YAML key) */
+int  apply_option(cli_args_t *args, const char *key, const char *val);
+int  is_flag_key(const char *key);
+int  validate_args(const cli_args_t *args);
+void write_args_yaml(FILE *fp, const cli_args_t *args);
 
 /* Add particle type `type` to the selection.  The first explicit request
  * replaces the default; later ones accumulate, in any order. */

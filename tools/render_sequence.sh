@@ -33,9 +33,21 @@
 #   -j, --jobs      <N>      Parallel imbas_renderer invocations   [default: 1]
 #   -l, --levels  vmin,vmax  Skip probe; use fixed log10 density bounds
 #                            e.g. --levels -1.0,4.5
+#   -i, --interval  <I>      Render only interval I (0-based), for job arrays;
+#                            needs --levels or an existing levels file
+#   -f, --force              Re-render intervals whose frames already exist
+#   -P, --probe-only         Find and save the colour levels, then stop
 #   -d, --dry-run            Print commands without executing
 #   -v, --verbose            Print progress messages
 #   -h, --help               Show this help
+#
+# RESUMING:
+#   Intervals whose frames all exist are skipped.  The colour levels are saved
+#   in <outdir>/<prefix>.levels and reused.  Use --force (and delete the levels
+#   file) after changing the view, the colours or the frame count.
+#
+# LAUNCHER:
+#   Set IMBAS_LAUNCHER to run the renderer through e.g. "srun -n 1 -c 32".
 #
 # FRAME NUMBERING:
 #   For K snapshot intervals each producing N frames (shared endpoints):
@@ -86,6 +98,10 @@ JOBS=1
 DRY_RUN=0
 VERBOSE=0
 LEVELS=""       # empty = run probe pass; "vmin,vmax" = skip probe
+ONLY=""         # empty = all intervals
+FORCE=0
+PROBE_ONLY=0
+LAUNCHER="${IMBAS_LAUNCHER:-}"
 
 # ─── Argument parsing ────────────────────────────────────────────────────────
 usage() {
@@ -106,6 +122,9 @@ while [[ $# -gt 0 ]]; do
         -p|--prefix)   PREFIX="$2";  shift 2 ;;
         -j|--jobs)     JOBS="$2";    shift 2 ;;
         -l|--levels)   LEVELS="$2"; shift 2 ;;
+        -i|--interval) ONLY="$2";   shift 2 ;;
+        -f|--force)    FORCE=1;     shift   ;;
+        -P|--probe-only) PROBE_ONLY=1; shift ;;
         -d|--dry-run)  DRY_RUN=1;   shift   ;;
         -v|--verbose)  VERBOSE=1;   shift   ;;
         -h|--help)     usage ;;
@@ -201,6 +220,15 @@ trap 'rm -rf "$TMPBASE"' EXIT
 # Skip if the user supplied --levels vmin,vmax explicitly.
 
 LEVEL_FLAGS=""   # will be set to "-no_auto_levels -vmin X -vmax Y"
+LEVELS_FILE="${OUTDIR}/${PREFIX}.levels"
+
+if [[ -z "$LEVELS" && $FORCE -eq 0 && -f "$LEVELS_FILE" ]]; then
+    LEVELS=$(cat "$LEVELS_FILE")
+    echo "Reusing levels from $LEVELS_FILE"
+fi
+if [[ -n "$ONLY" && -z "$LEVELS" && $DRY_RUN -eq 0 ]]; then
+    die "--interval needs --levels or $LEVELS_FILE (run once with --probe-only)."
+fi
 
 if [[ -n "$LEVELS" ]]; then
     # User-supplied levels — parse and use directly
@@ -226,7 +254,7 @@ else
 
     PROBE_TMPDIR="${TMPBASE}/probe"
     mkdir -p "$PROBE_TMPDIR"
-    PROBE_CMD="\"$BINARY\" -config \"$CONFIG\" $PROBE_FLAGS -output \"${PROBE_TMPDIR}/probe\" -itmax 1"
+    PROBE_CMD="$LAUNCHER \"$BINARY\" -config \"$CONFIG\" $PROBE_FLAGS -output \"${PROBE_TMPDIR}/probe\" -itmax 1 -lock_levels"
 
     info "Probe command: $PROBE_CMD"
 
@@ -234,19 +262,14 @@ else
         # Capture stdout; imbas_renderer prints the locked levels as:
         #   "Levels locked: vmin=X.XXX vmax=X.XXX"
         PROBE_LOG="${PROBE_TMPDIR}/probe.log"
-        eval "$PROBE_CMD" 2>&1 | tee "$PROBE_LOG"
+        eval "$PROBE_CMD" 2>&1 | tee "$PROBE_LOG" || die "level probe failed (see output above)."
 
-        LEVELS_LINE=$(grep "Levels locked" "$PROBE_LOG" | tail -1)
-        if [[ -z "$LEVELS_LINE" ]]; then
-            echo "WARNING: Could not find 'Levels locked' in probe output." >&2
-            echo "         Falling back to per-interval auto-levels (flicker may occur)." >&2
-            echo "         Check $PROBE_LOG for details." >&2
-        else
-            VMIN=$(echo "$LEVELS_LINE" | grep -oE 'vmin=[^ ]+' | cut -d= -f2)
-            VMAX=$(echo "$LEVELS_LINE" | grep -oE 'vmax=[^ ]+' | cut -d= -f2)
-            LEVEL_FLAGS="-no_auto_levels -vmin $VMIN -vmax $VMAX"
-            echo "Levels locked globally: vmin=$VMIN  vmax=$VMAX"
-        fi
+        LEVELS_LINE=$(grep "Levels locked" "$PROBE_LOG" | tail -1 || true)
+        [[ -n "$LEVELS_LINE" ]] || die "no 'Levels locked' line from the probe; use --levels."
+        VMIN=$(echo "$LEVELS_LINE" | grep -oE 'vmin=[^ ]+' | cut -d= -f2)
+        VMAX=$(echo "$LEVELS_LINE" | grep -oE 'vmax=[^ ]+' | cut -d= -f2)
+        LEVEL_FLAGS="-no_auto_levels -vmin $VMIN -vmax $VMAX"
+        echo "Levels locked globally: vmin=$VMIN  vmax=$VMAX"
     else
         echo "[DRY-RUN] $PROBE_CMD"
         echo "[DRY-RUN] Would parse 'Levels locked' line and pin vmin/vmax globally."
@@ -254,6 +277,14 @@ else
     fi
 fi
 echo ""
+if [[ $DRY_RUN -eq 0 ]]; then
+    echo "${VMIN},${VMAX}" > "$LEVELS_FILE"
+fi
+if [[ $PROBE_ONLY -eq 1 ]]; then
+    echo "Probe only: stopping."
+    exit 0
+fi
+
 # Each entry: "<interval_index> <first_global_frame> <snap_prev> <snap_a> <snap_b> <snap_next>"
 # We emit them in order and later run them (possibly in parallel with xargs).
 
@@ -306,8 +337,22 @@ for (( i=0; i<N_INTERVALS; i++ )); do
 
     # Write command to the command file:
     #   Fields: interval_dir | global_start | keep_frames | render_command
-    CMD="\"$BINARY\" -config \"$CONFIG\" $EXTRA_FLAGS $LEVEL_FLAGS -output \"$INTERVAL_ROOT\" -itmax $NFRAMES"
-    echo "${INTERVAL_TMPDIR}|${GLOBAL_FRAME}|${KEEP_FRAMES}|${CMD}" >> "$CMDS_FILE"
+    CMD="$LAUNCHER \"$BINARY\" -config \"$CONFIG\" $EXTRA_FLAGS $LEVEL_FLAGS -output \"$INTERVAL_ROOT\" -itmax $NFRAMES"
+    WANTED=1
+    [[ -n "$ONLY" && "$ONLY" -ne $i ]] && WANTED=0
+    if [[ $WANTED -eq 1 && $FORCE -eq 0 ]]; then
+        MISSING=0
+        for (( f=0; f<KEEP_FRAMES; f++ )); do
+            [[ -f "$(printf '%s/%s.%04d.png' "$OUTDIR" "$PREFIX" $(( GLOBAL_FRAME + f )))" ]] || MISSING=1
+        done
+        if [[ $MISSING -eq 0 ]]; then
+            echo "Interval $i: frames exist, skipping"
+            WANTED=0
+        fi
+    fi
+    if [[ $WANTED -eq 1 ]]; then
+        echo "${INTERVAL_TMPDIR}|${GLOBAL_FRAME}|${KEEP_FRAMES}|${CMD}" >> "$CMDS_FILE"
+    fi
 
     GLOBAL_FRAME=$(( GLOBAL_FRAME + KEEP_FRAMES ))
 done
@@ -322,7 +367,7 @@ run_interval() {
     info "Running: $RENDER_CMD"
 
     if [[ $DRY_RUN -eq 0 ]]; then
-        eval "$RENDER_CMD" || { echo "ERROR: imbas_renderer failed for $INTERVAL_DIR" >&2; return 1; }
+        eval "$RENDER_CMD" < /dev/null || { echo "ERROR: imbas_renderer failed for $INTERVAL_DIR" >&2; return 1; }
     else
         echo "[DRY-RUN] $RENDER_CMD"
     fi
@@ -345,19 +390,25 @@ if [[ $JOBS -le 1 ]]; then
         run_interval "$line"
     done < "$CMDS_FILE"
 else
-    # Portable parallel execution using background jobs + a semaphore counter.
-    # Avoids export -f / xargs -P which behave differently on macOS bash 3.2.
+    # Batches of $JOBS, waiting on each process so that failures are seen
+    # (portable to the bash 3.2 of macOS).
     echo "[INFO] Running up to $JOBS parallel jobs..."
-    RUNNING=0
+    PIDS=()
+    FAILED=0
+    wait_batch() {
+        local pid
+        for pid in ${PIDS[@]+"${PIDS[@]}"}; do
+            wait "$pid" || FAILED=1
+        done
+        PIDS=()
+    }
     while IFS= read -r line; do
         run_interval "$line" &
-        RUNNING=$(( RUNNING + 1 ))
-        if [[ $RUNNING -ge $JOBS ]]; then
-            wait -n 2>/dev/null || wait   # wait -n needs bash 4.3+; fall back
-            RUNNING=$(( RUNNING - 1 ))
-        fi
+        PIDS+=($!)
+        if [[ ${#PIDS[@]} -ge $JOBS ]]; then wait_batch; fi
     done < "$CMDS_FILE"
-    wait   # drain any remaining background jobs
+    wait_batch
+    [[ $FAILED -eq 0 ]] || die "at least one interval failed."
 fi
 
 rm -f "$CMDS_FILE"

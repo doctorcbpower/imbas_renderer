@@ -18,6 +18,7 @@
 #include "compute_smoothing.h"
 #include "postprocess.h"
 #include "layers.h"
+#include "wtime.h"
 
 #ifndef IMAGE_DIMENSIONX
 #define IMAGE_DIMENSIONX 768
@@ -72,6 +73,9 @@ static void print_usage(const char *prog)
         "  -input  <file>          Snapshot root (no extension)\n"
         "  -output <file>          Output image root; frames written as root.NNNN.png\n"
         "  [-isHDF5]               HDF5 format (default: Gadget binary)\n"
+        "  [-image_size nx,ny]     Image size in pixels\n"
+        "  [-subsample N]          Keep every Nth particle, for quick previews\n"
+        "  [-dry_run]              Check settings and files, report, and stop\n"
         "  [-units 0|1]            0=simulation units, 1=box-normalised coords\n"
         "  [-xc <val>]             X centre of view volume\n"
         "  [-yc <val>]             Y centre of view volume\n"
@@ -121,7 +125,7 @@ static void print_usage(const char *prog)
         "\n"
         "Layers mode (physical grids for tools/colour_layers.py):\n"
         "  [-layers <out.hdf5>]    Write mass and temperature/dispersion grids\n"
-        "  [-image_size nx,ny]     Grid size (default 1920,1080); -lbox is the width\n"
+        "  [-image_size nx,ny]     Default 1920,1080 in this mode; -lbox is the width\n"
         "  [-depth <val>]          Line-of-sight depth (default lbox)\n"
         "  [-spin <deg>] [-tilt <deg>]  View rotation about y, then x\n"
         "  [-layer_ngb <N>]        Neighbours (default 32 stars, 64 others)\n"
@@ -155,6 +159,19 @@ static void frame_free(frame_t *f)
     memset(f, 0, sizeof(*f));
 }
 
+/* Keep every Nth particle */
+static void subsample_particles(frame_t *f, int step)
+{
+    long long m = 0;
+    for (long long i = 0; i < f->n; i += step, m++) {
+        f->x[m] = f->x[i];
+        f->y[m] = f->y[i];
+        f->z[m] = f->z[i];
+        f->ptype[m] = f->ptype[i];
+    }
+    f->n = m;
+}
+
 /*
  * Load (or interpolate) the particles, cut out the view volume, distribute
  * across MPI tasks and compute smoothing lengths.  Everything in `f` is built
@@ -181,6 +198,8 @@ static int frame_load(frame_t *f, const cli_args_t *cfg,
                      cfg->xcen, cfg->ycen, cfg->zcen, cfg->lbox,
                      cfg->ptype_mask, &f->n);
 
+    if (cfg->subsample > 1) subsample_particles(f, cfg->subsample);
+
 #ifdef ENABLE_MPI
     split_across_tasks_as_slabs(f->x, f->y, f->z, &f->n,
                                 cfg->xcen, cfg->ycen, cfg->zcen,
@@ -201,7 +220,8 @@ static int frame_load(frame_t *f, const cli_args_t *cfg,
         /* The cache records only the particle count and kernel settings, so
          * it cannot be trusted once positions depend on the time. */
         cli_args_t smooth_cfg = *cfg;
-        if (hermite_mode(cfg) || hermite3_mode(cfg) || cfg->interp_frac != 0.0f)
+        if (hermite_mode(cfg) || hermite3_mode(cfg) || cfg->interp_frac != 0.0f ||
+            cfg->subsample > 1)
             smooth_cfg.sph_cache[0] = '\0';
 
         f->smoothing_length =
@@ -209,6 +229,31 @@ static int frame_load(frame_t *f, const cli_args_t *cfg,
                                       cfg->xcen, cfg->ycen, cfg->zcen);
     }
     return 0;
+}
+
+/* Record the settings next to the output, as <root>.params.yml */
+static void save_params(const cli_args_t *cfg)
+{
+    const char *root = cfg->layers_file[0] ? cfg->layers_file
+                                           : cfg->image_file_root;
+    char path[600];
+    snprintf(path, sizeof(path), "%s.params.yml", root);
+    FILE *fp = fopen(path, "w");
+    if (!fp) {
+        fprintf(stderr, "Warning: cannot write '%s'\n", path);
+        return;
+    }
+    fputs("# Settings used by imbas_renderer; rerun with -config\n", fp);
+    write_args_yaml(fp, cfg);
+    fclose(fp);
+}
+
+static void stop(int status)
+{
+#ifdef ENABLE_MPI
+    MPI_Finalize();
+#endif
+    exit(status);
 }
 
 /* ------------------------------------------------------------------ */
@@ -245,20 +290,37 @@ int main(int argc, char *argv[])
             break;
         }
     }
-    /* If yes, load in the parameters */
-    if (cfg.config_path[0])
-        load_yaml_config(cfg.config_path, &cfg);   /* YAML baseline */
-    /* Parse command line arguments, if any have been passed in */
-    parse_args(argc, argv, &cfg);                  /* CLI wins      */
+    /* If yes, load in the parameters: YAML baseline, then CLI wins.
+     * Any problem stops the run before particles are read. */
+    int bad = 0;
+    if (cfg.config_path[0] && load_yaml_config(cfg.config_path, &cfg) != 0)
+        bad = 1;
+    if (parse_args(argc, argv, &cfg) != 0) bad = 1;
+    if (bad || validate_args(&cfg) != 0) stop(1);
+
+    if (ThisTask == 0 && cfg.dry_run) {
+        printf("Settings:\n");
+        write_args_yaml(stdout, &cfg);
+    }
+    if (ThisTask == 0 && !cfg.dry_run) save_params(&cfg);
 
     /* Layers mode writes physical grids and exits */
     if (cfg.layers_file[0]) {
+        if (cfg.dry_run) {
+            printf("Dry run: settings and input files are OK.\n");
+            stop(0);
+        }
         int status = render_layers(&cfg);
 #ifdef ENABLE_MPI
         MPI_Finalize();
 #endif
         return status;
     }
+
+    int width  = cfg.image_nx > 0 ? cfg.image_nx : IMAGE_DIMENSIONX;
+    int height = cfg.image_ny > 0 ? cfg.image_ny : IMAGE_DIMENSIONY;
+    cfg.image_nx = width;
+    cfg.image_ny = height;
 
     /* Load snapshot header */
     struct sim_info header;
@@ -275,13 +337,28 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    if (cfg.dry_run) {
+        if (ThisTask == 0) {
+            long long total = 0;
+            for (int t = 0; t < header.num_types; t++) total += header.nall[t];
+            /* positions, types and rotated copies; interpolation holds more */
+            double gb = (double)total * 28.0 / NTask / 1e9;
+            printf("Image: %d x %d pixels\n", width, height);
+            printf("Particles in snapshot: %lld\n", total);
+            printf("Particle arrays: at least %.3g GB per task "
+                   "(%d task(s))\n", gb, NTask);
+            printf("Dry run: settings and input files are OK.\n");
+        }
+        stop(0);
+    }
+
     /* Derive simulation-unit centre */
     double xc = cfg.xcen, yc = cfg.ycen, zc = cfg.zcen;
 
     /* ---- Allocate image buffers ---- */
-    float *data        = (float *)calloc(IMAGE_DIMENSIONX * IMAGE_DIMENSIONY,
+    float *data        = (float *)calloc(width * height,
                                          sizeof(float));
-    float *global_data = (float *)calloc(IMAGE_DIMENSIONX * IMAGE_DIMENSIONY,
+    float *global_data = (float *)calloc(width * height,
                                          sizeof(float));
     if (!data || !global_data) {
         fprintf(stderr, "malloc failed for image buffers\n");
@@ -305,13 +382,13 @@ int main(int argc, char *argv[])
     int   time_sweep  = (hermite_mode(&cfg) || hermite3_mode(&cfg))
                         && cfg.itmax > 1;
     char  image_file[256] = "";
-    clock_t tstart, tfinish;
+    double tstart, tfinish;
     frame_t frame;
     memset(&frame, 0, sizeof(frame));
 
     for (int iter = 0; iter < n_frames; iter++) {
-        memset(data,        0, IMAGE_DIMENSIONX * IMAGE_DIMENSIONY * sizeof(float));
-        memset(global_data, 0, IMAGE_DIMENSIONX * IMAGE_DIMENSIONY * sizeof(float));
+        memset(data,        0, width * height * sizeof(float));
+        memset(global_data, 0, width * height * sizeof(float));
 
         if (iter == 0 || time_sweep) {
             if (time_sweep)
@@ -345,30 +422,30 @@ int main(int argc, char *argv[])
         /* ngrid_z: cap at 256 to avoid enormous allocations at high res */
         int effective_ngrid_z = cfg.ngrid_z > 0
                               ? cfg.ngrid_z
-                              : (IMAGE_DIMENSIONX < 256 ? IMAGE_DIMENSIONX : 256);
+                              : (width < 256 ? width : 256);
 
-        tstart = clock();
+        tstart = wtime();
         smooth_to_mesh(frame.n, frame.smoothing_length,
                        frame.rx, frame.ry, frame.rz,
                        xc, yc, zc, BoundingBox,
                        (float)effective_ngrid_z,
-                       IMAGE_DIMENSIONX, IMAGE_DIMENSIONY, data);
-        tfinish = clock();
+                       width, height, data);
+        tfinish = wtime();
         fprintf(stdout, "smooth_to_mesh - time: %.2f s\n",
-                (double)(tfinish - tstart) / CLOCKS_PER_SEC);
+                tfinish - tstart);
         fflush(stdout);
 
 #ifdef ENABLE_MPI
         MPI_Reduce(data, global_data,
-                   IMAGE_DIMENSIONX * IMAGE_DIMENSIONY,
+                   width * height,
                    MPI_FLOAT, MPI_SUM, 0, MPI_COMM_WORLD);
 #else
         memcpy(global_data, data,
-               IMAGE_DIMENSIONX * IMAGE_DIMENSIONY * sizeof(float));
+               width * height * sizeof(float));
 #endif
 
         if (ThisTask == 0) {
-            int npix_g = IMAGE_DIMENSIONX * IMAGE_DIMENSIONY;
+            int npix_g = width * height;
 
             /* Optionally fix the colour levels from the first frame */
             if (cfg.rcfg.auto_levels && cfg.lock_levels && iter == 0) {
@@ -388,13 +465,18 @@ int main(int argc, char *argv[])
              */
             float noise_floor_abs = powf(10.0f, cfg.rcfg.vmin) * NOISE_FLOOR_FRACTION;
 
-            postprocess_frame(global_data, IMAGE_DIMENSIONX, IMAGE_DIMENSIONY, noise_floor_abs);
+            postprocess_frame(global_data, width, height, noise_floor_abs);
 
             snprintf(image_file, sizeof(image_file),
                      "%s.%04d.png", cfg.image_file_root, iter);
-            write_to_png_ex(image_file,
-                            IMAGE_DIMENSIONX, IMAGE_DIMENSIONY,
-                            global_data, &cfg.rcfg);
+            if (write_to_png_ex(image_file,
+                            width, height,
+                            global_data, &cfg.rcfg) != 0) {
+#ifdef ENABLE_MPI
+                MPI_Abort(MPI_COMM_WORLD, 1);
+#endif
+                return 1;
+            }
         }
 
         if (cfg.zoom > 0) BoundingBox *= cfg.zoom_factor;

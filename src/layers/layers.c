@@ -1016,8 +1016,8 @@ int render_layers(const cli_args_t *cfg)
     base.centre[1] = cfg->ycen * scale;
     base.centre[2] = cfg->zcen * scale;
     base.width  = cfg->lbox * scale;
-    base.nx     = cfg->image_nx;
-    base.ny     = cfg->image_ny;
+    base.nx     = cfg->image_nx > 0 ? cfg->image_nx : 1920;
+    base.ny     = cfg->image_ny > 0 ? cfg->image_ny : 1080;
     base.spin   = cfg->spin;
     base.tilt   = cfg->tilt;
     base.depth  = cfg->depth * scale;

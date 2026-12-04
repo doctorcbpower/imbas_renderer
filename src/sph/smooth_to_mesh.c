@@ -20,6 +20,7 @@
  * grid, eliminating all atomic contention without per-thread grid copies.
  */
 
+#include "wtime.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -496,7 +497,7 @@ void smooth_to_mesh(long long NumPart, float *smoothing_length,
 #ifdef ENABLE_MPI
     double t_dep = MPI_Wtime();
 #else
-    clock_t t_dep = clock();
+    double t_dep = wtime();
 #endif
     /*
      * Pack particle data into AoS layout before deposit.
@@ -593,7 +594,7 @@ void smooth_to_mesh(long long NumPart, float *smoothing_length,
            MPI_Wtime() - t_dep, total_deposited);
 #else
     printf("  deposit_sph_2d: %.2f s, %lld pixel writes\n",
-           (double)(clock()-t_dep)/CLOCKS_PER_SEC, total_deposited);
+           wtime() - t_dep, total_deposited);
 #endif
     fflush(stdout);
 

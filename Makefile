@@ -49,7 +49,12 @@ endif
 
 # -------- MPI --------
 ifeq ($(ENABLE_MPI),1)
-    CC := mpicc
+    # Cray systems have no mpicc: the cc wrapper already links MPI
+    ifeq ($(SYSTEM),Setonix)
+        CC := cc
+    else
+        CC := mpicc
+    endif
     OPT += -DENABLE_MPI
     # Homebrew's mpicc wraps Apple clang, which rejects -fopenmp: use gcc
     ifneq ($(filter $(SYSTEM),MacBook MacPro),)
@@ -94,33 +99,32 @@ ifeq ($(SYSTEM),MacPro)
     YAML_OPTS := -lyaml
 endif
 
+# Library locations on the clusters: override on the command line or in the
+# environment, e.g. make SYSTEM=Setonix PNG_HOME=/path/to/libpng
 ifeq ($(SYSTEM),Setonix)
-    PNG_HOME := /software/projects/pawsey1164/cpower
-    PNG_LIBS := $(PNG_HOME)/lib
-    PNG_INCL := $(PNG_HOME)/include
-    PNG_OPTS := -lpng
-    HDF5_INCL := $(HDF5_DIR)/include -DH5_USE_16_API
-    HDF5_LIBS := $(HDF5_DIR)/lib
-    HDF5_OPTS := -lhdf5
+    PNG_HOME  ?= $(MYSOFTWARE)
+    YAML_HOME ?= $(PNG_HOME)
+    HDF5_HOME ?= $(or $(PAWSEY_HDF5_HOME),$(HDF5_DIR))
 endif
 
 ifeq ($(SYSTEM),OzSTAR)
-    PNG_LIBS := /opt/local/lib
-    PNG_INCL := /opt/local/include
-    PNG_OPTS := -lpng
-    HDF5_INCL := $(EBROOTHDF5)/include -DH5_USE_16_API
-    HDF5_LIBS := $(EBROOTHDF5)/lib
-    HDF5_OPTS := -lhdf5
+    PNG_HOME  ?= /opt/local
+    YAML_HOME ?= $(or $(EBROOTLIBYAML),/usr)
+    HDF5_HOME ?= $(EBROOTHDF5)
 endif
 
-ifeq ($(SYSTEM),Naranjo)
-    PNG_HOME := /home/bsreedhar/software/modules/libpng/1.6.44
-    PNG_LIBS := $(PNG_HOME)/lib
-    PNG_INCL := $(PNG_HOME)/include
-    PNG_OPTS := -lpng
-    HDF5_INCL := $(EBROOTHDF5)/include -DH5_USE_16_API
-    HDF5_LIBS := $(EBROOTHDF5)/lib
+ifneq ($(filter $(SYSTEM),Setonix OzSTAR),)
+    PNG_LIBS  := $(PNG_HOME)/lib
+    PNG_INCL  := $(PNG_HOME)/include
+    PNG_OPTS  := -lpng
+    HDF5_INCL := $(HDF5_HOME)/include -DH5_USE_16_API
+    HDF5_LIBS := $(HDF5_HOME)/lib
     HDF5_OPTS := -lhdf5
+    YAML_INCL := $(YAML_HOME)/include
+    YAML_LIBS := $(YAML_HOME)/lib
+    YAML_OPTS := -lyaml
+    # so that the binary finds these libraries inside batch jobs
+    LDFLAGS += -Wl,-rpath,$(PNG_LIBS) -Wl,-rpath,$(YAML_LIBS) -Wl,-rpath,$(HDF5_LIBS)
 endif
 
 # ---------------------------------------------------------------------------

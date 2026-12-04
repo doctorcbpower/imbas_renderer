@@ -5,6 +5,7 @@
  * so the call site in main() is a single unconditional line.
  */
 
+#include "wtime.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -12,9 +13,6 @@
 #include "compute_smoothing.h"
 #include "args.h"
 
-#ifndef IMAGE_DIMENSIONX
-#define IMAGE_DIMENSIONX 768
-#endif
 
 /* Forward declarations — defined in find_neighbours.c */
 void find_neighbours_fast(int num_part, float *smoothing_length, int num_ngb,
@@ -48,16 +46,16 @@ float *compute_smoothing_lengths(const cli_args_t *cfg,
 
     /* Pass physical voxel size as xmin so find_neighbours can apply
      * a resolution-based h cap.  The y/z min args are unused. */
-    float vox_size = (float)cfg->lbox / (float)IMAGE_DIMENSIONX;
+    float vox_size = (float)cfg->lbox / (float)cfg->image_nx;
 
-    clock_t tstart = clock();
+    double tstart = wtime();
 
     if (cfg->fast_smooth) {
         find_neighbours_fast((int)NumPart, smoothing_length, cfg->num_ngb,
                              x, y, z,
                              vox_size, 0.0f, 0.0f, cfg->sph_eta,
                              cfg->sph_cache[0] ? cfg->sph_cache : NULL,
-                             IMAGE_DIMENSIONX);
+                             cfg->image_nx);
     } else {
         find_neighbours_cached((int)NumPart, smoothing_length, cfg->num_ngb,
                                x, y, z,
@@ -65,9 +63,9 @@ float *compute_smoothing_lengths(const cli_args_t *cfg,
                                cfg->sph_cache[0] ? cfg->sph_cache : NULL);
     }
 
-    clock_t tfinish = clock();
+    double tfinish = wtime();
     fprintf(stdout, "find_neighbours - time: %.2f s\n",
-            (double)(tfinish - tstart) / CLOCKS_PER_SEC);
+            tfinish - tstart);
     fflush(stdout);
 
     return smoothing_length;

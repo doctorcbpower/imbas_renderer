@@ -33,5 +33,4 @@ SYSTEM ?= MacBook
 #SYSTEM ?= MacPro
 #SYSTEM ?= OzSTAR
 #SYSTEM ?= Setonix
-#SYSTEM ?= Naranjo
 
