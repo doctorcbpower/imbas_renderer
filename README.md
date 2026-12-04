@@ -2,6 +2,10 @@
 
 Imbas (n.) /'imbəs/ — Old Irish for "inspiration" - is a rendering engine for transforming raw astrophysical simulation data into high-fidelity visual maps. It reads particle snapshots in Gadget binary or HDF5 format (e.g. GADGET4, SWIFT, Arepo) and produces PNG images with full control over colourmap, opacity, density scaling, and SPH kernel smoothing. It supports single-frame renders, zoom sequences, and rotation animations, as well as interpolations between frames. It is parallelised with OpenMP and optionally MPI.
 
+![Dark matter halo rendered with layers mode](images/halo_layers_composite.jpg)
+
+*Dark matter in a halo from a cosmological zoom simulation at z = 0, rendered with [layers mode](#layers-mode-physical-quantities). Brightness shows projected surface density and hue the local velocity dispersion, from blue (low) to red (high); the densest centre tends to white.*
+
 ---
 
 ## Features
@@ -19,7 +23,7 @@ Imbas (n.) /'imbəs/ — Old Irish for "inspiration" - is a rendering engine for
 - **Layers mode** — writes physical grids (mass surface density, plus temperature for gas or velocity dispersion for dark matter and stars) with per-type adaptive smoothing, for TNG-style colouring in Python, including camera-path movies; reads Gadget, Arepo and SWIFT snapshots
 - **Multi-particle-type support** — gas, dark matter, stars, or any bitmask combination
 - **OpenMP parallelism** — deposit and neighbour search scale across all available cores
-- **MPI parallelism** — x-slab decomposition for distributed-memory clusters
+- **MPI parallelism** — each task reads a share of the particles and the images are summed (kernel-smoothing builds redistribute into x-slabs first)
 
 ---
 
@@ -42,17 +46,65 @@ On macOS with Homebrew: `brew install gcc hdf5 libpng libyaml`
 
 ## Building
 
-Set the `SYSTEM` variable to match your platform, then (the binary is `imbas_renderer`):
+Choose your machine with `SYSTEM`, then build (the binary is `imbas_renderer`):
 
 ```bash
 make clean && make
-# or override on the command line without editing the Makefile
-make SYSTEM=Setonix
+# or override on the command line without editing anything
+make clean && make SYSTEM=Setonix
 ```
 
-Supported platform targets: `MacBook`, `MacPro`, `OzSTAR`, `Setonix`, `Naranjo`, `Magnus`.
+### Machine files
 
-On `MacBook` and `MacPro` the compiler defaults to Homebrew `gcc-15` (also under `mpicc`), because Apple clang does not accept `-fopenmp`. Set `CC` to use a different one. In `Config.mk`, keep comments off the `ENABLE_OPENMP` and `ENABLE_MPI` lines.
+Each machine has a file in `config/`, picked by `SYSTEM` (case is ignored). `SYSTEM` is set in `Config.mk` and defaults to `MacBook`.
+
+| File | Machine |
+|------|---------|
+| `config/macbook.mk` | Apple Silicon Mac, Homebrew in `/opt/homebrew` |
+| `config/macpro.mk` | Intel Mac, Homebrew in `/usr/local` |
+| `config/setonix.mk` | Setonix (Pawsey) |
+| `config/ozstar.mk` | OzSTAR |
+
+A machine file sets the include directory, library directory and link flags for libpng, HDF5 and libyaml (`PNG_*`, `HDF5_*`, `YAML_*`). It may also set `CC` or `MPICC`, or add to `CFLAGS`, `LDFLAGS` and `LDLIBS`. To add a machine, copy the closest file to `config/<name>.mk` and build with `make SYSTEM=<name>`. Machine files can also live elsewhere: `make CONFIG_DIR=/path/to/dir SYSTEM=<name>`.
+
+`Config.mk` holds the options that do not depend on the machine (image size, deposit mode, OpenMP and MPI). Keep comments off its `ENABLE_OPENMP` and `ENABLE_MPI` lines.
+
+The Mac files default the compiler to Homebrew `gcc-15` (also under `mpicc`), because Apple clang does not accept `-fopenmp`; set `CC` to use a different one. Run `make print-config` to see what will be used, and `make clean` after changing machine.
+
+On `Setonix` and `OzSTAR` the library locations can be overridden with `PNG_HOME`, `YAML_HOME` and `HDF5_HOME`.
+
+### Running on Setonix
+
+`scripts/setonix/` holds a build script and Slurm job scripts. Check the module names and library paths before first use.
+
+```bash
+PNG_HOME=$MYSOFTWARE scripts/setonix/build.sh
+sbatch --account=<project> scripts/setonix/render_image.sbatch my.yml
+```
+
+For a snapshot sequence, find the colour levels once, then render the intervals as a job array (here 4 snapshots, so intervals 0-2):
+
+```bash
+sbatch --account=<project> scripts/setonix/render_sequence.sbatch base.yml snapshots.txt frames --probe-only
+sbatch --account=<project> --dependency=afterok:<jobid> --array=0-2 \
+    scripts/setonix/render_sequence.sbatch base.yml snapshots.txt frames
+```
+
+For a layers-mode camera path (Python with numpy, h5py and matplotlib; set `VENV` to a virtual environment):
+
+```bash
+sbatch --account=<project> --export=ALL,VENV=$MYSOFTWARE/venv scripts/setonix/render_flight.sbatch \
+    camera.txt flight -- -isHDF5 -dark_matter -xc 28.47 -yc 23.90 -zc 23.38 -input snap_062
+```
+
+For one large layers-mode image of a snapshot, with colouring (Python as above):
+
+```bash
+sbatch --account=<project> --export=ALL,SNAP=/path/to/snap_0125/snap_0125 \
+    scripts/setonix/render_layers.sbatch
+```
+
+The defaults suit a 512³ run. The comments at the top of the script give the settings for 2048³ and for zooming on one object. Layers mode runs as a single task, holds at most 2×10⁹ particles per type, and reads the whole snapshot for any view, so memory is set by the slab thickness and run time partly by disk speed.
 
 ### Compile-time options
 
@@ -99,6 +151,8 @@ All parameters can be set in a YAML file and overridden on the command line. Thi
 
 **Precedence order:** compiled defaults → YAML file → command-line flags.
 
+Unknown options, bad values, missing snapshots and a config file that cannot be read stop the run with a non-zero exit status before particles are loaded. Each run writes its resolved settings to `<output>.params.yml` (`<layers file>.params.yml` in layers mode), which `-config` accepts.
+
 Every YAML key is the CLI flag name without the leading `-`. A fully annotated template is provided in `config.yml`. A minimal example:
 
 ```yaml
@@ -127,6 +181,19 @@ sph_cache:   snap122.hcache
 |------|-------------|
 | `-input <file>` | Snapshot root path (without `.hdf5` extension) |
 | `-output <file>` | Output image filename root |
+| `-lbox <val>` | Side length of view volume (optional with `-camera`) |
+
+### Large snapshots
+
+HDF5 snapshots are read in chunks, and only particles of the requested types inside the view are kept, so memory scales with what is drawn: about 16 bytes per kept particle (28 with rotation). Split snapshots (`<root>.N.hdf5`, including SWIFT's with a virtual `<root>.hdf5`) are read from the parts. `-subsample` is applied while reading. Snapshot interpolation and Gadget binary input still load whole snapshots.
+
+### Run control
+
+| Flag | Description |
+|------|-------------|
+| `-image_size nx,ny` | Image size in pixels (default: `IMAGE_DIMENSIONX/Y` at compile time; 1920,1080 in layers mode) |
+| `-subsample <N>` | Keep every Nth particle, for quick previews; colour levels from a preview do not carry over to a full render. Not in layers mode |
+| `-dry_run` | Check settings and input files, print them, and stop |
 
 ### Particle selection
 
@@ -166,8 +233,8 @@ The first type you request replaces the default (dark matter); further requests 
 
 | Flag | Description |
 |------|-------------|
-| `-auto_pct_lo <val>` | Low clip percentile 0–1 (default 0.001) |
-| `-auto_pct_hi <val>` | High clip percentile 0–1 (default 0.999) |
+| `-auto_pct_lo <val>` | Low clip percentile 0–1 (default 0.10) |
+| `-auto_pct_hi <val>` | High clip percentile 0–1 (default 1.0) |
 | `-no_auto_levels` | Use fixed vmin/vmax instead of auto-levelling |
 | `-vmin <val>` | Lower density clip in log10 units (with `-no_auto_levels`) |
 | `-vmax <val>` | Upper density clip in log10 units (with `-no_auto_levels`) |
@@ -607,3 +674,13 @@ This produces a movie with `n_snapshots × n_interp` frames. Particles move smoo
 **Limitations of velocity extrapolation**
 
 The interpolation is first-order (straight-line motion), which is accurate for small `interp_frac` values but breaks down near strong interactions or mergers where the velocity field changes rapidly within a snapshot interval. For cosmological dark matter simulations with `n_interp = 10` the result is visually seamless. Reduce `n_interp` or increase `snap_dt` if you see unphysical particle trajectories.
+
+---
+
+## Citation
+
+If you use imbas in your work, please cite it using the metadata in [CITATION.cff](CITATION.cff) (GitHub's "Cite this repository" button reads this file).
+
+## Licence
+
+imbas is released under the [MIT License](LICENSE).

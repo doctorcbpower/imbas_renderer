@@ -44,13 +44,14 @@ float get_rand(int seed) { return (float)rand() / RAND_MAX; }
  * of-local-quantiles approach costs O(NTask²) communication (tiny) and
  * O(N/NTask × log(N/NTask)) compute, and gives balance within 1-2%.
  */
-void split_across_tasks_as_slabs(float *x, float *y, float *z,
+void split_across_tasks_as_slabs(float **px, float **py, float **pz,
                                   long long *NumPart,
                                   float xc, float yc, float zc,
                                   float lbox, float BoxSize)
 {
     (void)yc; (void)zc; (void)BoxSize;
 
+    float *x = *px, *y = *py, *z = *pz;
     int i, j;
     long long local_n = *NumPart;
 
@@ -237,11 +238,10 @@ void split_across_tasks_as_slabs(float *x, float *y, float *z,
     }
 
     *NumPart = num_proc;
-    memcpy(x, posx, num_proc * sizeof(float));
-    memcpy(y, posy, num_proc * sizeof(float));
-    memcpy(z, posz, num_proc * sizeof(float));
-
-    free(posx); free(posy); free(posz);
+    /* a task may now hold more particles than it read: hand over the new
+     * arrays rather than copying into the old ones */
+    free(x); free(y); free(z);
+    *px = posx; *py = posy; *pz = posz;
     for (i = 0; i < NTask; i++) free(pid[i]);
     free(pid); free(num_x); free(num_gather);
 

@@ -40,6 +40,7 @@
 #include "load_particles.h"
 #include "args.h"
 #include "io.h"
+#include "filter.h"
 #include "globals.h"   /* ThisTask */
 
 /* ================================================================== */
@@ -57,21 +58,6 @@ static int alloc_particle_arrays(long long n,
         fprintf(stderr, "load_particles: malloc failed for position arrays\n");
         free(*x); free(*y); free(*z); free(*ptype);
         *x = *y = *z = NULL; *ptype = NULL;
-        return -1;
-    }
-    return 0;
-}
-
-static int alloc_velocity_arrays(long long n,
-                                 float **vx, float **vy, float **vz)
-{
-    *vx = (float *)malloc(sizeof(float) * n);
-    *vy = (float *)malloc(sizeof(float) * n);
-    *vz = (float *)malloc(sizeof(float) * n);
-    if (!*vx || !*vy || !*vz) {
-        fprintf(stderr, "load_particles: malloc failed for velocity arrays\n");
-        free(*vx); free(*vy); free(*vz);
-        *vx = *vy = *vz = NULL;
         return -1;
     }
     return 0;
@@ -309,6 +295,11 @@ static int read_reference(const cli_args_t *cfg, const struct sim_info *header,
         return -1;
     }
 
+    if (NumPart > (long long)UINT32_MAX) {
+        fprintf(stderr, "Snapshot interpolation is limited to %u particles; "
+                "this snapshot has %lld\n", UINT32_MAX, NumPart);
+        return -1;
+    }
     if (alloc_particle_arrays(NumPart, x, y, z, ptype) != 0) return -1;
 
     uint64_t *ids = (uint64_t *)malloc(sizeof(uint64_t) * NumPart);
@@ -427,56 +418,39 @@ int load_particles(const cli_args_t      *cfg,
                    int                  **ptype,
                    long long             *NumPartRead_out)
 {
-    long long NumPart = count_header_particles(header);
+    *NumPartRead_out = 0;
 
+    if (cfg->isHDF5) {
+        /* Read in chunks, selecting and subsampling on the way */
+        particle_filter_t flt = {
+            .BoxSize = header->BoxSize,
+            .xc = (float)cfg->xcen, .yc = (float)cfg->ycen,
+            .zc = (float)cfg->zcen, .lbox = (float)cfg->lbox,
+            .ptype_mask = cfg->ptype_mask,
+            .subsample = cfg->subsample,
+            .vel_scale = cfg->interp_frac *
+                         (cfg->snap_dt > 0.0f ? cfg->snap_dt : 1.0f),
+        };
+        if (ThisTask == 0) { fprintf(stdout, "Reading particles...\n"); fflush(stdout); }
+        (void)filename;
+        if (read_hdf5_selected(cfg->file_root, header->NumFiles, &flt,
+                               x, y, z, ptype, NumPartRead_out) != 0)
+            return -1;
+        printf("Task %d: kept %lld particles\n", ThisTask, *NumPartRead_out);
+        fflush(stdout);
+        return 0;
+    }
+
+    /* Gadget binary: everything is read, the caller selects */
+    long long NumPart = count_header_particles(header);
     if (alloc_particle_arrays(NumPart, x, y, z, ptype) != 0)
         return -1;
-
-    int do_interp = (cfg->interp_frac != 0.0f && cfg->isHDF5);
-    float *vx = NULL, *vy = NULL, *vz = NULL;
-    if (do_interp) {
-        if (alloc_velocity_arrays(NumPart, &vx, &vy, &vz) != 0) {
-            free(*x); free(*y); free(*z); free(*ptype);
-            return -1;
-        }
-    }
-
     if (ThisTask == 0) { fprintf(stdout, "Reading particles...\n"); fflush(stdout); }
-
-    *NumPartRead_out = 0;
-    if (cfg->isHDF5) {
-        if (read_particles_from_hdf5(cfg->file_root, *x, *y, *z, vx, vy, vz,
-                                     NULL,        /* partid not needed here */
-                                     *ptype, header->NumFiles, 1,
-                                     NumPartRead_out) != 0) {
-            free(*x); free(*y); free(*z); free(*ptype);
-            free(vx); free(vy); free(vz);
-            *x = *y = *z = NULL; *ptype = NULL;
-            return -1;
-        }
-    } else {
-        read_particles_from_gadget_binary(cfg->file_root, *x, *y, *z, *ptype,
-                                           header->NumFiles, NumPartRead_out);
-    }
-
-    fprintf(stdout, "NumPart: %llu\tNumPartRead: %llu\n",
+    read_particles_from_gadget_binary(cfg->file_root, *x, *y, *z, *ptype,
+                                       header->NumFiles, NumPartRead_out);
+    fprintf(stdout, "NumPart: %lld\tNumPartRead: %lld\n",
             NumPart, *NumPartRead_out);
     fflush(stdout);
-
-    if (do_interp) {
-        float scale = (cfg->snap_dt > 0.0f)
-                    ? cfg->interp_frac * cfg->snap_dt
-                    : cfg->interp_frac;
-        fprintf(stdout, "Linear interpolation: frac=%.4f  dt=%.4g  scale=%.4g\n",
-                cfg->interp_frac, cfg->snap_dt, scale);
-        fflush(stdout);
-        for (long long k = 0; k < *NumPartRead_out; k++) {
-            (*x)[k] += scale * vx[k];
-            (*y)[k] += scale * vy[k];
-            (*z)[k] += scale * vz[k];
-        }
-        free(vx); free(vy); free(vz);
-    }
     return 0;
 }
 

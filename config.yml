@@ -6,14 +6,16 @@
 # ---------------------------------------------------------------------------
 # I/O
 # ---------------------------------------------------------------------------
-snap_a:      /Users/00075868/Currentwork/HiSURFS/HiSURFS-6pt25_0091/HiSURFS-6pt25_0091 
-snap_b:      /Users/00075868/Currentwork/HiSURFS/HiSURFS-6pt25_0093/HiSURFS-6pt25_0093
-output:      /Users/00075868/Currentwork/HiSURFS/frames/interp
+input:       /path/to/snapshot_122   # root, without .hdf5
+output:      frame                   # writes frame.0000.png, ...
 isHDF5:      true
-gas: true
-snap_dt:     0.0024
-itmax:       8          # t = 0, 1/23, 2/23, ..., 1
-lock_levels: true
+#image_size: "1920,1080"             # default: compiled-in size
+#subsample:  10                      # keep every 10th particle (previews)
+
+# Interpolation between snapshots (instead of input)
+#snap_a:     /path/to/snapshot_122
+#snap_b:     /path/to/snapshot_123
+#itmax:      8                       # frames from snap_a to snap_b
 
 # ---------------------------------------------------------------------------
 # View

@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata below."
+type: software
+title: "imbas: a renderer for astrophysical simulation data"
+abstract: >-
+  imbas is a C code that makes images and movies from particle and mesh
+  snapshots of astrophysical simulations. It offers cloud-in-cell and
+  kernel-smoothed projection, interpolation between snapshots, and a layers
+  mode that writes physical surface density, temperature and velocity
+  dispersion grids for colouring afterwards. It is parallelised with OpenMP,
+  with optional MPI.
+authors:
+  - family-names: Power
+    given-names: Chris
+    affiliation: "The University of Western Australia"
+  - family-names: Sreedhar
+    given-names: Balu
+version: "1.0.0"
+license: MIT
+repository-code: "https://github.com/doctorcbpower/imbas_renderer"
+keywords:
+  - astronomy
+  - cosmological simulations
+  - visualisation
+  - smoothed particle hydrodynamics

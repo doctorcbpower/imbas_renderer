@@ -1,3 +1,4 @@
+#include "wtime.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -262,12 +263,12 @@ void find_neighbours_cached(int num_part, float *smoothing_length, int num_ngb,
     fprintf(stdout, "KD-tree built in %.2f s (wall)\n", t1 - t0);
     t0 = MPI_Wtime();
 #else
-    clock_t c0 = clock();
+    double c0 = wtime();
     kd_tree_t *tree = kd_build(pos, num_part);
-    clock_t c1 = clock();
+    double c1 = wtime();
     fprintf(stdout, "KD-tree built in %.2f s\n",
-            (double)(c1-c0)/CLOCKS_PER_SEC);
-    c0 = clock();
+            c1 - c0);
+    c0 = wtime();
 #endif
     fflush(stdout);
 
@@ -393,9 +394,9 @@ void find_neighbours_cached(int num_part, float *smoothing_length, int num_ngb,
     t1 = MPI_Wtime();
     fprintf(stdout, "Neighbour search done in %.2f s (wall)\n", t1 - t0);
 #else
-    c1 = clock();
+    c1 = wtime();
     fprintf(stdout, "Neighbour search done in %.2f s\n",
-            (double)(c1-c0)/CLOCKS_PER_SEC);
+            c1 - c0);
 #endif
     fprintf(stdout,
         "find_neighbours: %d isolated + %d capped "
@@ -483,7 +484,7 @@ void find_neighbours_fast(int num_part, float *smoothing_length, int num_ngb,
 #ifdef ENABLE_MPI
     double t0 = MPI_Wtime();
 #else
-    clock_t t0 = clock();
+    double t0 = wtime();
 #endif
 
     fast_smoothing_lengths_internal(num_part, smoothing_length, num_ngb,
@@ -494,7 +495,7 @@ void find_neighbours_fast(int num_part, float *smoothing_length, int num_ngb,
             MPI_Wtime() - t0);
 #else
     fprintf(stdout, "find_neighbours (fast): %.2f s\n",
-            (double)(clock()-t0)/CLOCKS_PER_SEC);
+            wtime() - t0);
 #endif
     fflush(stdout);
 
