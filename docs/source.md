@@ -14,7 +14,7 @@
 | `find_neighbours.c` | Smoothing length computation — O(N) density-grid estimator and exact KNN; disk caching |
 | `flat_kd_tree.h` | Header-only flat-array kd-tree for exact KNN search, including a search that returns neighbour indices |
 | `deposit_sph_2d.c` | Direct 2D SPH kernel projection (separate translation unit for compiler inlining) |
-| `smooth_to_mesh.c` | Density field construction — SPH 2D deposit or tiled CIC 3D deposit + projection |
+| `smooth_to_mesh.c` | Density field construction — SPH 2D deposit or single-pass CIC deposit |
 | `kernels.c` | Cubic spline kernel and 2D projected kernel; lookup tables |
 | `colormap.c` | Colour palettes, opacity transfer functions, `render_config_t` pipeline |
 | `select_particles.c` | View-volume selection and particle type masking |

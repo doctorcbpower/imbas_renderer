@@ -18,7 +18,7 @@ Imbas (n.) /'imbəs/ — Old Irish for "inspiration" - is a rendering engine for
 ## Features
 
 - **CIC and SPH deposit modes** — cloud-in-cell for speed, or kernel-smoothed SPH projection for publication-quality images
-- **Tiled CIC deposit** — processes large images (4K, 8K) in horizontal strips, keeping peak RAM under 300 MB regardless of output resolution
+- **Single-pass CIC deposit** — one pass over the particles onto a grid the size of the image (256 MB at 8192×8192)
 - **O(N) smoothing length estimator** (`-fast_smooth`) — replaces ~160s exact KNN search with a sub-second density-grid estimate; smoothing lengths are cached to disk
 - **Direct 2D SPH projection** — projects particles straight onto the image plane using the analytically integrated cubic spline kernel, bypassing the 3D grid entirely
 - **10 built-in colourmap palettes** — viridis, magma, inferno, plasma, hot, fire, ice, grayscale, coolwarm, custom

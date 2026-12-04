@@ -9,7 +9,7 @@ Timings measured on a 4-core Apple M2 with an earlier version of the code, befor
 | `-fast_smooth` smoothing lengths | ~0.9s | ~0.9s |
 | Smoothing length cache load | <0.1s | <0.1s |
 | SPH 2D deposit (`-DKERNEL_SMOOTHING`) | ~15s | ~300s |
-| CIC tiled deposit | ~3s | ~50s |
+| CIC deposit (earlier tiled version) | ~3s | ~50s |
 | PNG write | <0.1s | ~1s |
 
 The SPH deposit is memory-bandwidth limited. For 4K/8K movies CIC mode is much faster, but it deposits each particle on only a couple of pixels, so it looks grainy wherever particles are sparse. For smooth images use the SPH deposit or layers mode.
@@ -26,17 +26,9 @@ Measured on an 8-core Mac with 16 GB of memory, including reading the snapshot:
 | Same, next frame of a camera path | — | about 0.4 s |
 | SWIFT full-box slab, 4096×4096 | 32 million (with periodic images) | about 40 s, 2.1 GB peak |
 
-## CIC strip memory usage
+## CIC deposit
 
-| Resolution | Depth | Strip height | Peak RAM per strip |
-|-----------|-------|-------------|-------------------|
-| 768×768 | 128 | 64 | 25 MB |
-| 2048×2048 | 128 | 64 | 67 MB |
-| 4096×4096 | 128 | 64 | 134 MB |
-| 8192×8192 | 128 | 64 | 268 MB |
-| 8192×8192 | 256 | 64 | 536 MB |
-
-Use `-DCIC_STRIP_HEIGHT=128` for fewer passes at the cost of 2× more RAM per strip. Use `-DCIC_STRIP_HEIGHT=0` to disable tiling and restore the original monolithic allocation (only practical for small images).
+The CIC deposit makes one pass over the particles onto a grid the size of the image, using 4 bytes per pixel (64 MB at 4096×4096, 256 MB at 8192×8192). On an 8-core Mac, 512³ particles take about 3 s at 4096×4096. Earlier versions worked in 64-row strips and re-read every particle for each strip, which took about 140 s for the same render.
 
 ## Smoothing length tuning (`-fast_smooth`)
 

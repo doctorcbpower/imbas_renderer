@@ -65,7 +65,7 @@ static grid_t *alloc_grid(int w, int h, int d, const char *tag)
     grid_t *g = (grid_t *)calloc(nvox, sizeof(grid_t));
     if (!g)
         fprintf(stderr,
-            "smooth_to_mesh: cannot allocate %zu MB. Reduce -ngrid_z.\n", mb);
+            "smooth_to_mesh: cannot allocate %zu MB. Reduce -image_size.\n", mb);
     return g;
 }
 
@@ -437,12 +437,12 @@ void smooth_to_mesh(long long NumPart, float *smoothing_length,
      * projects directly to 2D.  Skip the allocation entirely so we don't
      * waste width*height*depth*4 bytes (8GB at 4096×4096×128). */
     grid_t *dens3d = NULL;
-#elif CIC_STRIP_HEIGHT > 0
-    /* Tiled CIC: strip grids are allocated per-strip below.
-     * No monolithic grid needed here. */
-    grid_t *dens3d = NULL;
 #else
-    /* Original monolithic CIC grid */
+    /* The grid is only ever summed along z, and the two z weights of a
+     * particle add to one, so a single slice gives the same image.  The
+     * grid is then no bigger than the image, and all of it is filled in
+     * one pass over the particles. */
+    depth = 1;
     grid_t *dens3d = alloc_grid(lw, height, depth, tag);
     if (!dens3d) {
         memset(data, 0, (size_t)width * height * sizeof(float));
@@ -597,183 +597,7 @@ void smooth_to_mesh(long long NumPart, float *smoothing_length,
 #endif
     fflush(stdout);
 
-#else  /* CIC path: tiled strip deposit                               */
-    /*
-     * Tiled CIC deposit for large images (4K / 8K).
-     *
-     * Instead of one monolithic lw×height×depth grid (8 GB at 8K×8K×128),
-     * we process the image in horizontal strips of CIC_STRIP_HEIGHT rows.
-     * Each strip allocates lw×strip_h×depth, which stays under ~300 MB
-     * at any practical resolution:
-     *
-     *   8192×8192×128×4 bytes = 32 GB  (monolithic — impossible)
-     *   8192× 64 ×128×4 bytes = 268 MB (strip — fine)
-     *
-     * For each strip we make a single pass over all particles, depositing
-     * only those whose CIC stencil overlaps the strip's y-rows.  The
-     * fraction of particles processed per strip is strip_h / height, so
-     * total work = N_particles × N_strips × (strip_h / height) = N_particles.
-     * Cost is identical to the monolithic approach; only peak RAM changes.
-     *
-     * OpenMP parallelises within each strip using the existing y-row
-     * decomposition: threads own sub-ranges of [strip_y0, strip_y1).
-     *
-     * Set CIC_STRIP_HEIGHT at compile time:
-     *   -DCIC_STRIP_HEIGHT=64   (default — 268 MB at 8K, 134 MB at 4K)
-     *   -DCIC_STRIP_HEIGHT=128  (faster for small images, 2× memory)
-     *   -DCIC_STRIP_HEIGHT=0    (disable tiling — use full grid, original behaviour)
-     */
-#ifndef CIC_STRIP_HEIGHT
-#define CIC_STRIP_HEIGHT 64
-#endif
-
-#if CIC_STRIP_HEIGHT > 0
-    {
-        const int strip_h = CIC_STRIP_HEIGHT;
-        const int n_strips = (height + strip_h - 1) / strip_h;
-        long long total_deposited = 0;
-
-        printf("smooth_to_mesh CIC: %d strips of %d rows  "
-               "(grid per strip: %zu MB)\n",
-               n_strips, strip_h,
-               (size_t)lw * strip_h * depth * sizeof(grid_t) / (1024*1024));
-        fflush(stdout);
-
-        memset(data, 0, (size_t)width * height * sizeof(float));
-
-        for (int strip = 0; strip < n_strips; strip++) {
-            int strip_y0 = strip * strip_h;
-            int strip_y1 = strip_y0 + strip_h;
-            if (strip_y1 > height) strip_y1 = height;
-            
-            /* --- Ghost rows: expand allocation by 1 row on each side ---
-             * A CIC stencil spans 2 voxels, so a particle at the last row
-             * of a strip deposits weight into strip_y1, which belongs to
-             * the next strip.  Without ghost rows that weight is silently
-             * dropped, producing a density deficit every CIC_STRIP_HEIGHT
-             * rows — the visible seam lines.
-             * ghost=1 is sufficient because the CIC stencil is only 2 wide. */
-            const int ghost = 1;
-            int alloc_y0 = (strip_y0 > 0)      ? strip_y0 - ghost : strip_y0;
-            int alloc_y1 = (strip_y1 < height)  ? strip_y1 + ghost : strip_y1;
-            int alloc_h  = alloc_y1 - alloc_y0;
-            
-            /* Allocate ghost-padded strip grid */
-            grid_t *strip_grid = (grid_t *)calloc(
-                                                  (size_t)lw * alloc_h * depth, sizeof(grid_t));
-            if (!strip_grid) {
-                fprintf(stderr,
-                        "smooth_to_mesh: failed to allocate strip grid "
-                        "(%zu MB). Try smaller -CIC_STRIP_HEIGHT.\n",
-                        (size_t)lw * alloc_h * depth * sizeof(grid_t) / (1024*1024));
-                break;
-            }
-            
-#ifdef ENABLE_OPENMP
-            int NThreads = omp_get_max_threads();
-#pragma omp parallel num_threads(NThreads) reduction(+:total_deposited)
-            {
-                int tid    = omp_get_thread_num();
-                /* Thread owns a sub-range of the TRUE strip rows (not ghost rows).
-                 * deposit_cic_yrange clips to [thr_y0, thr_y1) in image space,
-                 * but deposits into the ghost-padded grid via alloc_y0 offset. */
-                int thr_y0 = alloc_y0 + (long long)tid       * alloc_h / NThreads;
-                int thr_y1 = alloc_y0 + (long long)(tid + 1) * alloc_h / NThreads;
-                total_deposited += deposit_cic_yrange(NumPart, x, y, z,
-                                                      xc, yc, zc, lbox, width, lw, height, depth,
-                                                      lx_start, thr_y0, thr_y1,
-                                                      alloc_y0, alloc_h, strip_grid);
-            }
-#else
-            total_deposited += deposit_cic_yrange(NumPart, x, y, z,
-                                                  xc, yc, zc, lbox, width, lw, height, depth,
-                                                  lx_start, alloc_y0, alloc_y1,
-                                                  alloc_y0, alloc_h, strip_grid);
-#endif
-            
-            /* Project only the TRUE rows (not ghost rows) into the output image.
-             * iy_grid offsets into the ghost-padded strip_grid. */
-            for (int iz = 0; iz < depth; iz++) {
-                for (int iy = strip_y0; iy < strip_y1; iy++) {
-                    int iy_grid = iy - alloc_y0;
-                    const grid_t *src = strip_grid
-                    + (size_t)iz * alloc_h * lw
-                    + (size_t)iy_grid * lw;
-                    float *dst = data + (size_t)iy * width + lx_start;
-                    for (int ix = 0; ix < lw; ix++)
-                        dst[ix] += (float)src[ix];
-                }
-            }
-            
-            free(strip_grid);
-            
-            if (n_strips > 4) {
-                printf("  strip %d/%d done\n", strip + 1, n_strips);
-                fflush(stdout);
-            }
-        }
-        
-//        for (int strip = 0; strip < n_strips; strip++) {
-//            int strip_y0 = strip * strip_h;
-//            int strip_y1 = strip_y0 + strip_h;
-//            if (strip_y1 > height) strip_y1 = height;
-//            int this_strip_h = strip_y1 - strip_y0;
-//
-//            /* Allocate just this strip's grid */
-//            grid_t *strip_grid = (grid_t *)calloc(
-//                (size_t)lw * this_strip_h * depth, sizeof(grid_t));
-//            if (!strip_grid) {
-//                fprintf(stderr,
-//                        "smooth_to_mesh: failed to allocate strip grid "
-//                        "(%zu MB). Try smaller -CIC_STRIP_HEIGHT.\n",
-//                        (size_t)lw * this_strip_h * depth * sizeof(grid_t) / (1024*1024));
-//                break;
-//            }
-//
-//#ifdef ENABLE_OPENMP
-//            int NThreads = omp_get_max_threads();
-//            #pragma omp parallel num_threads(NThreads) reduction(+:total_deposited)
-//            {
-//                int tid    = omp_get_thread_num();
-//                /* Thread owns a sub-range within this strip */
-//                int thr_y0 = strip_y0 + (long long)tid       * this_strip_h / NThreads;
-//                int thr_y1 = strip_y0 + (long long)(tid + 1) * this_strip_h / NThreads;
-//                total_deposited += deposit_cic_yrange(NumPart, x, y, z,
-//                                                      xc, yc, zc, lbox, width, lw, height, depth,
-//                                                      lx_start, thr_y0, thr_y1,
-//                                                      strip_y0, this_strip_h, strip_grid);
-//            }
-//#else
-//            total_deposited += deposit_cic_yrange(NumPart, x, y, z,
-//                               xc, yc, zc, lbox, width, lw, height, depth,
-//                               lx_start, strip_y0, strip_y1,
-//                               strip_y0, this_strip_h, strip_grid);
-//#endif
-//
-//            
-////            /* Project this strip's 3D grid into the 2D output image.
-////             * project_strip_offset writes only to rows [strip_y0, strip_y1). */
-////            for (int iz = 0; iz < depth; iz++) {
-////                const grid_t *slice = strip_grid + (size_t)iz * this_strip_h * lw;
-////                for (int iy = 0; iy < this_strip_h; iy++) {
-////                    const grid_t *src = slice + (size_t)iy * lw;
-////                    float *dst = data + (size_t)(strip_y0 + iy) * width + lx_start;
-////                    for (int ix = 0; ix < lw; ix++)
-////                        dst[ix] += (float)src[ix];
-////                }
-////            }
-////
-////            free(strip_grid);
-////
-////            if (n_strips > 4) {
-////                printf("  strip %d/%d done\n", strip + 1, n_strips);
-////                fflush(stdout);
-////            }
-//        }
-//        (void)total_deposited;
-    }
-
-#else  /* CIC_STRIP_HEIGHT == 0: original monolithic allocation */
+#else  /* CIC path: one pass, y-row decomposition */
     {
         long long total_deposited = 0;
 #ifdef ENABLE_OPENMP
@@ -800,7 +624,6 @@ void smooth_to_mesh(long long NumPart, float *smoothing_length,
         project_strip(dens3d, lw, height, depth, lx_start, width, data);
         free(dens3d);
     }
-#endif /* CIC_STRIP_HEIGHT > 0 */
 #endif /* KERNEL_SMOOTHING */
 
     report_range(data, width * height);

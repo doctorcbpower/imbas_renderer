@@ -135,7 +135,7 @@ static void print_usage(const char *prog)
         "  [-sphere <radius>]      Spherical cut instead of the depth slab\n"
         "\n"
         "3-D grid:\n"
-        "  [-ngrid_z <N>]          Depth of 3-D density grid (default min(width,256))\n",
+        "  [-ngrid_z <N>]          Ignored; kept for old config files\n",
         prog);
     fflush(stdout);
 }
@@ -441,16 +441,11 @@ int main(int argc, char *argv[])
                          frame.rx, frame.ry, frame.rz, frame.n,
                          xc, yc, zc, cfg.rot_axis, cfg.rot_dangle, iter);
 
-        /* ngrid_z: cap at 256 to avoid enormous allocations at high res */
-        int effective_ngrid_z = cfg.ngrid_z > 0
-                              ? cfg.ngrid_z
-                              : (width < 256 ? width : 256);
-
         tstart = wtime();
         smooth_to_mesh(frame.n, frame.smoothing_length,
                        frame.rx, frame.ry, frame.rz,
                        xc, yc, zc, BoundingBox,
-                       (float)effective_ngrid_z,
+                       (float)cfg.ngrid_z,
                        width, height, data);
         tfinish = wtime();
         fprintf(stdout, "smooth_to_mesh - time: %.2f s\n",

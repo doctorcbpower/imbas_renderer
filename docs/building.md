@@ -46,7 +46,6 @@ Set these as `OPT += ...` lines in `Config.mk`, or copy it to your own file and 
 | `-DMIN_RHO_FRAC=f` | Skip particles below this fraction of mean density (default 0.1) |
 | `-DIMAGE_DIMENSIONX=N` | Output image width in pixels (default 768) |
 | `-DIMAGE_DIMENSIONY=N` | Output image height in pixels (default 768) |
-| `-DCIC_STRIP_HEIGHT=N` | CIC strip height in rows (default 64); set to 0 for original monolithic allocation |
 
 ## Compiler flags
 

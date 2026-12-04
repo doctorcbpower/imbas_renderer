@@ -101,12 +101,6 @@ auto_pct_hi: 0.999
 #fast_smooth: false    # true = fast O(N) grid estimator; false = KNN (~30 s)
 
 # ---------------------------------------------------------------------------
-# 3-D grid depth
-# Default: min(IMAGE_DIMENSIONX, 256).  Reduce for lower memory use.
-# ---------------------------------------------------------------------------
-#ngrid_z: 128
-
-# ---------------------------------------------------------------------------
 # Time interpolation  (sub-snapshot frames using stored velocities)
 # ---------------------------------------------------------------------------
 #interp_frac: 0.0   # 0 = snapshot positions; 1 = one full interval ahead

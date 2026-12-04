@@ -24,11 +24,10 @@
 
 ## 4K or 8K movie frame (CIC mode)
 
-Compile with the desired resolution and tiled strip support. Put the options in a file of their own, here `Config4k.mk`:
+Compile with the desired resolution. Put the options in a file of their own, here `Config4k.mk`:
 
 ```makefile
 OPT += -DCIC
-OPT += -DCIC_STRIP_HEIGHT=64
 OPT += -DIMAGE_DIMENSIONX=4096
 OPT += -DIMAGE_DIMENSIONY=4096
 ```
@@ -43,12 +42,12 @@ Then render:
 ./imbas_renderer \
     -input snapshot_122 -output frames_4k \
     -isHDF5 -xc 56.18 -yc 43.35 -zc 49.13 -lbox 1.0 \
-    -dark_matter -colormap magma -ngrid_z 128 \
+    -dark_matter -colormap magma \
     -auto_pct_lo 0.1 -auto_pct_hi 0.9999 -bg_color 0,0,0,1 \
     -itmax 1
 ```
 
-Peak RAM with `CIC_STRIP_HEIGHT=64`: 134 MB at 4K×4K×128, 268 MB at 8K×8K×128. Without tiling the equivalent monolithic grids would be 8 GB and 32 GB respectively.
+The CIC grid is the size of the image: 64 MB at 4096×4096 and 256 MB at 8192×8192, on top of the particles.
 
 ## 36-frame rotation animation
 

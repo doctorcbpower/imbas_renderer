@@ -137,7 +137,7 @@ Output frames are named `<prefix>.NNNN.png`.
 | `-sph_cache <file>` | Cache smoothing lengths; reloaded if particle count and parameters match |
 | `-num_ngb <N>` | Target neighbour count for smoothing length (default 32) |
 | `-sph_eta <val>` | h = eta × dist_to_Nth_neighbour (default 1.2; larger = smoother) |
-| `-ngrid_z <N>` | Depth of 3D density grid for CIC mode (default = image width) |
+| `-ngrid_z <N>` | Ignored; accepted so that old configuration files still load |
 
 ## Custom colourmap
 
