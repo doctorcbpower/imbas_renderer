@@ -201,8 +201,8 @@ The first type you request replaces the default (dark matter); further requests 
 
 | Flag | Description |
 |------|-------------|
-| `-auto_pct_lo <val>` | Low clip percentile 0–1 (default 0.001) |
-| `-auto_pct_hi <val>` | High clip percentile 0–1 (default 0.999) |
+| `-auto_pct_lo <val>` | Low clip percentile 0–1 (default 0.10) |
+| `-auto_pct_hi <val>` | High clip percentile 0–1 (default 1.0) |
 | `-no_auto_levels` | Use fixed vmin/vmax instead of auto-levelling |
 | `-vmin <val>` | Lower density clip in log10 units (with `-no_auto_levels`) |
 | `-vmax <val>` | Upper density clip in log10 units (with `-no_auto_levels`) |
