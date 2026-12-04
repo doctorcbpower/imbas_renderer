@@ -155,6 +155,10 @@ sph_cache:   snap122.hcache
 | `-output <file>` | Output image filename root |
 | `-lbox <val>` | Side length of view volume (optional with `-camera`) |
 
+### Large snapshots
+
+HDF5 snapshots are read in chunks, and only particles of the requested types inside the view are kept, so memory scales with what is drawn: about 16 bytes per kept particle (28 with rotation). Split snapshots (`<root>.N.hdf5`, including SWIFT's with a virtual `<root>.hdf5`) are read from the parts. `-subsample` is applied while reading. Snapshot interpolation and Gadget binary input still load whole snapshots.
+
 ### Run control
 
 | Flag | Description |

@@ -38,6 +38,11 @@ float *compute_smoothing_lengths(const cli_args_t *cfg,
      * Not needed for CIC mode — smooth_to_mesh ignores smoothing_length
      * when KERNEL_SMOOTHING is not defined.
      */
+    if (NumPart > 2147483647LL) {
+        fprintf(stderr, "Kernel smoothing is limited to 2147483647 particles "
+                "per task: use -subsample or more MPI tasks\n");
+        exit(1);
+    }
     float *smoothing_length = (float *)malloc(sizeof(float) * NumPart);
     if (!smoothing_length) {
         fprintf(stderr, "compute_smoothing_lengths: malloc failed\n");
