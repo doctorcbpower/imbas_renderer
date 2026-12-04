@@ -94,8 +94,8 @@ struct point {
  */
 struct sim_info {
     int    num_types;      /* actual number of particle types in this file  */
-    int   *npart;          /* [num_types] particle counts in this file      */
-    int   *nall;           /* [num_types] total particle counts (all files) */
+    long long *npart;      /* [num_types] particle counts in this file      */
+    long long *nall;       /* [num_types] total particle counts (all files) */
     double *massarr;       /* [num_types] table masses (0 = per-particle)   */
     double time;
     double redshift;

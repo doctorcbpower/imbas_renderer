@@ -102,11 +102,13 @@ def main():
     ap.add_argument("--jobs", type=int, default=4, help="colouring processes")
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--crf", type=int, default=17, help="x264 quality")
+    ap.add_argument("--no-movie", action="store_true",
+                    help="write frames only (no ffmpeg needed)")
     args = ap.parse_args(argv)
 
     if not passthrough:
         sys.exit("renderer arguments are required after '--'")
-    if shutil.which("ffmpeg") is None:
+    if not args.no_movie and shutil.which("ffmpeg") is None:
         sys.exit("ffmpeg not found on PATH")
 
     frames = camera_frames(args.camera)
@@ -160,6 +162,8 @@ def main():
             print(f"frames {chunk[0]}-{chunk[-1]} done "
                   f"({len(todo) - len(remaining)}/{len(todo)})", flush=True)
 
+    if args.no_movie:
+        return
     if frames != list(range(frames[0], frames[0] + len(frames))):
         print("frame numbers have gaps: movies not encoded")
         return

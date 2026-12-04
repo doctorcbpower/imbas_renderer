@@ -2,17 +2,19 @@
 # =============================================================================
 # Render a snapshot with imbas layers mode on Setonix.
 #
-# Build first, on a login node, from the imbas directory:
-#     module load hdf5/1.14.5-parallel-api-v112
-#     make clean && make SYSTEM=Setonix
+# Build first, on a login node, from the repository root:
+#     scripts/setonix/build.sh
 #
-# Dry run, 512^3 (the defaults below):
-#     sbatch --export=ALL,SNAP=/path/to/snap_0125/snap_0125 tools/setonix_layers.slurm
+# Submit from the repository root (or set IMBAS_DIR).  Dry run, 512^3:
+#     sbatch --account=<project> --export=ALL,SNAP=/path/to/snap_0125/snap_0125 \
+#            scripts/setonix/render_layers.sbatch
 #
 # 2048^3: take a whole node and a thinner slab (see DEPTH below):
-#     sbatch --cpus-per-task=128 --mem=230G --time=04:00:00 \
+#     sbatch --account=<project> --cpus-per-task=128 --mem=230G --time=04:00:00 \
 #            --export=ALL,SNAP=/path/to/snap_0125/snap_0125,DEPTH=5,SIZE=8192 \
-#            tools/setonix_layers.slurm
+#            scripts/setonix/render_layers.sbatch
+#
+# For PNGs, set VENV to a virtual environment with numpy, h5py and matplotlib.
 #
 # SNAP is the snapshot path without ".hdf5" (or ".0.hdf5" for a split one).
 #
@@ -20,7 +22,6 @@
 # the snapshot; comoving Mpc for SWIFT).
 # =============================================================================
 #SBATCH --job-name=imbas
-#SBATCH --account=pawsey1164
 #SBATCH --partition=work
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
@@ -54,13 +55,12 @@ COMPOSITE_RANGE=${COMPOSITE_RANGE:-"6.5 8.5"}
 Q_RANGE=${Q_RANGE:-"1.2 2.3"}
 
 # ---- where things are --------------------------------------------------------
-IMBAS_DIR=${IMBAS_DIR:-$HOME/software/imbas_renderer}
+IMBAS_DIR=${IMBAS_DIR:-$SLURM_SUBMIT_DIR}
 OUT=${OUT:-$MYSCRATCH/imbas/$(basename "$SNAP")_${SLURM_JOB_ID:-manual}}
 PYTHON=${PYTHON:-python3}           # needs numpy, h5py and matplotlib
 
-module load hdf5/1.14.5-parallel-api-v112
-# libpng built in the project software directory (see config/setonix.mk)
-export LD_LIBRARY_PATH=/software/projects/pawsey1164/cpower/lib:${LD_LIBRARY_PATH:-}
+source "$IMBAS_DIR/scripts/setonix/env.sh"
+[[ -n ${VENV:-} ]] && source "$VENV/bin/activate"
 
 set -eo pipefail
 
@@ -72,7 +72,7 @@ export HDF5_USE_FILE_LOCKING=FALSE
 export PYTHONDONTWRITEBYTECODE=1
 
 BIN=$IMBAS_DIR/imbas_renderer
-[[ -x $BIN ]] || { echo "ERROR: $BIN not found: build imbas first" >&2; exit 1; }
+[[ -x $BIN ]] || { echo "ERROR: $BIN not found: run scripts/setonix/build.sh first" >&2; exit 1; }
 [[ -f $SNAP.hdf5 || -f $SNAP.0.hdf5 ]] || { echo "ERROR: no snapshot at $SNAP" >&2; exit 1; }
 mkdir -p "$OUT"
 

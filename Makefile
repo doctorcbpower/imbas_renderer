@@ -33,6 +33,8 @@ ifeq ($(wildcard $(MACHINE_FILE)),)
     $(error No machine file '$(MACHINE_FILE)' for SYSTEM=$(SYSTEM). Available: $(basename $(notdir $(wildcard $(CONFIG_DIR)/*.mk))))
 endif
 MPICC := mpicc
+# how the libpng and libyaml include directories are searched
+LIB_I := -I
 include $(MACHINE_FILE)
 
 # -------- Feature flags (OPT passed into code) --------
@@ -76,8 +78,8 @@ INCL := \
 
 ALL_INCL := $(INCL) \
     -I$(HDF5_INCL) \
-    -I$(PNG_INCL)  \
-    $(if $(YAML_INCL),-I$(YAML_INCL))
+    $(LIB_I)$(PNG_INCL) \
+    $(if $(YAML_INCL),$(LIB_I)$(YAML_INCL))
 
 # ---------------------------------------------------------------------------
 # Sources, objects, deps  (auto-discovered)

@@ -19,7 +19,7 @@ Imbas (n.) /'imbəs/ — Old Irish for "inspiration" - is a rendering engine for
 - **Layers mode** — writes physical grids (mass surface density, plus temperature for gas or velocity dispersion for dark matter and stars) with per-type adaptive smoothing, for TNG-style colouring in Python, including camera-path movies; reads Gadget, Arepo and SWIFT snapshots
 - **Multi-particle-type support** — gas, dark matter, stars, or any bitmask combination
 - **OpenMP parallelism** — deposit and neighbour search scale across all available cores
-- **MPI parallelism** — x-slab decomposition for distributed-memory clusters
+- **MPI parallelism** — each task reads a share of the particles and the images are summed (kernel-smoothing builds redistribute into x-slabs first)
 
 ---
 
@@ -67,14 +67,37 @@ A machine file sets the include directory, library directory and link flags for 
 
 The Mac files default the compiler to Homebrew `gcc-15` (also under `mpicc`), because Apple clang does not accept `-fopenmp`; set `CC` to use a different one. Run `make print-config` to see what will be used, and `make clean` after changing machine.
 
+On `Setonix` and `OzSTAR` the library locations can be overridden with `PNG_HOME`, `YAML_HOME` and `HDF5_HOME`.
+
 ### Running on Setonix
 
-`tools/setonix_layers.slurm` renders a snapshot with layers mode and colours it. Build on a login node first, then submit from the imbas directory:
+`scripts/setonix/` holds a build script and Slurm job scripts. Check the module names and library paths before first use.
 
 ```bash
-module load hdf5/1.14.5-parallel-api-v112
-make clean && make SYSTEM=Setonix
-sbatch --export=ALL,SNAP=/path/to/snap_0125/snap_0125 tools/setonix_layers.slurm
+PNG_HOME=$MYSOFTWARE scripts/setonix/build.sh
+sbatch --account=<project> scripts/setonix/render_image.sbatch my.yml
+```
+
+For a snapshot sequence, find the colour levels once, then render the intervals as a job array (here 4 snapshots, so intervals 0-2):
+
+```bash
+sbatch --account=<project> scripts/setonix/render_sequence.sbatch base.yml snapshots.txt frames --probe-only
+sbatch --account=<project> --dependency=afterok:<jobid> --array=0-2 \
+    scripts/setonix/render_sequence.sbatch base.yml snapshots.txt frames
+```
+
+For a layers-mode camera path (Python with numpy, h5py and matplotlib; set `VENV` to a virtual environment):
+
+```bash
+sbatch --account=<project> --export=ALL,VENV=$MYSOFTWARE/venv scripts/setonix/render_flight.sbatch \
+    camera.txt flight -- -isHDF5 -dark_matter -xc 28.47 -yc 23.90 -zc 23.38 -input snap_062
+```
+
+For one large layers-mode image of a snapshot, with colouring (Python as above):
+
+```bash
+sbatch --account=<project> --export=ALL,SNAP=/path/to/snap_0125/snap_0125 \
+    scripts/setonix/render_layers.sbatch
 ```
 
 The defaults suit a 512³ run. The comments at the top of the script give the settings for 2048³ and for zooming on one object. Layers mode runs as a single task, holds at most 2×10⁹ particles per type, and reads the whole snapshot for any view, so memory is set by the slab thickness and run time partly by disk speed.
@@ -124,6 +147,8 @@ All parameters can be set in a YAML file and overridden on the command line. Thi
 
 **Precedence order:** compiled defaults → YAML file → command-line flags.
 
+Unknown options, bad values, missing snapshots and a config file that cannot be read stop the run with a non-zero exit status before particles are loaded. Each run writes its resolved settings to `<output>.params.yml` (`<layers file>.params.yml` in layers mode), which `-config` accepts.
+
 Every YAML key is the CLI flag name without the leading `-`. A fully annotated template is provided in `config.yml`. A minimal example:
 
 ```yaml
@@ -152,6 +177,19 @@ sph_cache:   snap122.hcache
 |------|-------------|
 | `-input <file>` | Snapshot root path (without `.hdf5` extension) |
 | `-output <file>` | Output image filename root |
+| `-lbox <val>` | Side length of view volume (optional with `-camera`) |
+
+### Large snapshots
+
+HDF5 snapshots are read in chunks, and only particles of the requested types inside the view are kept, so memory scales with what is drawn: about 16 bytes per kept particle (28 with rotation). Split snapshots (`<root>.N.hdf5`, including SWIFT's with a virtual `<root>.hdf5`) are read from the parts. `-subsample` is applied while reading. Snapshot interpolation and Gadget binary input still load whole snapshots.
+
+### Run control
+
+| Flag | Description |
+|------|-------------|
+| `-image_size nx,ny` | Image size in pixels (default: `IMAGE_DIMENSIONX/Y` at compile time; 1920,1080 in layers mode) |
+| `-subsample <N>` | Keep every Nth particle, for quick previews; colour levels from a preview do not carry over to a full render. Not in layers mode |
+| `-dry_run` | Check settings and input files, print them, and stop |
 
 ### Particle selection
 
@@ -191,8 +229,8 @@ The first type you request replaces the default (dark matter); further requests 
 
 | Flag | Description |
 |------|-------------|
-| `-auto_pct_lo <val>` | Low clip percentile 0–1 (default 0.001) |
-| `-auto_pct_hi <val>` | High clip percentile 0–1 (default 0.999) |
+| `-auto_pct_lo <val>` | Low clip percentile 0–1 (default 0.10) |
+| `-auto_pct_hi <val>` | High clip percentile 0–1 (default 1.0) |
 | `-no_auto_levels` | Use fixed vmin/vmax instead of auto-levelling |
 | `-vmin <val>` | Lower density clip in log10 units (with `-no_auto_levels`) |
 | `-vmax <val>` | Upper density clip in log10 units (with `-no_auto_levels`) |
@@ -432,7 +470,6 @@ The headers are split into focused modules to minimise recompilation when indivi
 | `tools/render_sequence.sh` | Renders interpolated animations across a list of snapshots; see `tools/README.md` |
 | `tools/snapshots.txt` | Example snapshot list for `render_sequence.sh` |
 | `tools/colour_layers.py` | Colours the grids written by layers mode, as density or density with a second quantity as hue; `--overlay` adds layers on top |
-| `tools/setonix_layers.slurm` | Slurm job that renders and colours a snapshot on Setonix |
 | `tools/render_flight.py` | Renders a layers-mode camera path in chunks, colours the frames in parallel and encodes the movie |
 | `tools/get_snap_dt.py` | Computes `snap_dt` for `-interp_frac` velocity extrapolation. It assumes the Gadget/Arepo velocity convention (stored = peculiar / sqrt(a)); SWIFT stores peculiar velocities, so check the units before using it with SWIFT |
 
