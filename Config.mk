@@ -27,11 +27,10 @@ OPT += -DIMAGE_DIMENSIONY=1024
 #OPT += -DSMOOTH_GRID=512
 
 # ---------------------------------------------------------------------------
-# Target system  (uncomment exactly one)
+# Target system  (uncomment exactly one, or add config/<name>.mk and name it)
 # ---------------------------------------------------------------------------
 SYSTEM ?= MacBook
 #SYSTEM ?= MacPro
 #SYSTEM ?= OzSTAR
 #SYSTEM ?= Setonix
-#SYSTEM ?= Naranjo
 

@@ -53,9 +53,9 @@ static void kd_nth_row(float *pos, int *idx, int start, int count, int dim)
     while (lo < hi) {
         /* Median-of-3 pivot */
         int mid = lo + (hi - lo) / 2;
-        float plo = pos[(start+lo) *KD_NDIM+dim];
-        float pmid= pos[(start+mid)*KD_NDIM+dim];
-        float phi = pos[(start+hi) *KD_NDIM+dim];
+        float plo = pos[(size_t)(start+lo)*KD_NDIM+dim];
+        float pmid= pos[(size_t)(start+mid)*KD_NDIM+dim];
+        float phi = pos[(size_t)(start+hi)*KD_NDIM+dim];
         float pivot;
         if (plo <= pmid && pmid <= phi) pivot = pmid;
         else if (phi <= pmid && pmid <= plo) pivot = pmid;
@@ -65,12 +65,12 @@ static void kd_nth_row(float *pos, int *idx, int start, int count, int dim)
 
         int i = lo, j = hi;
         while (i <= j) {
-            while (pos[(start+i)*KD_NDIM+dim] < pivot) i++;
-            while (pos[(start+j)*KD_NDIM+dim] > pivot) j--;
+            while (pos[(size_t)(start+i)*KD_NDIM+dim] < pivot) i++;
+            while (pos[(size_t)(start+j)*KD_NDIM+dim] > pivot) j--;
             if (i <= j) {
                 /* Swap full rows */
-                float *ra = pos + (start+i)*KD_NDIM;
-                float *rb = pos + (start+j)*KD_NDIM;
+                float *ra = pos + (size_t)(start+i)*KD_NDIM;
+                float *rb = pos + (size_t)(start+j)*KD_NDIM;
                 for (int d = 0; d < KD_NDIM; d++) {
                     float t = ra[d]; ra[d] = rb[d]; rb[d] = t;
                 }
@@ -89,10 +89,10 @@ static void kd_nth_row(float *pos, int *idx, int start, int count, int dim)
 static void kd_compute_bbox(const float *pos, int start, int count,
                               float *lo, float *hi)
 {
-    for (int d = 0; d < KD_NDIM; d++) lo[d] = hi[d] = pos[start*KD_NDIM+d];
+    for (int d = 0; d < KD_NDIM; d++) lo[d] = hi[d] = pos[(size_t)start*KD_NDIM+d];
     for (int i = start+1; i < start+count; i++)
         for (int d = 0; d < KD_NDIM; d++) {
-            float v = pos[i*KD_NDIM+d];
+            float v = pos[(size_t)i*KD_NDIM+d];
             if (v < lo[d]) lo[d] = v;
             if (v > hi[d]) hi[d] = v;
         }

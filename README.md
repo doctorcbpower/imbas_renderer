@@ -42,17 +42,42 @@ On macOS with Homebrew: `brew install gcc hdf5 libpng libyaml`
 
 ## Building
 
-Set the `SYSTEM` variable to match your platform, then (the binary is `imbas_renderer`):
+Choose your machine with `SYSTEM`, then build (the binary is `imbas_renderer`):
 
 ```bash
 make clean && make
-# or override on the command line without editing the Makefile
-make SYSTEM=Setonix
+# or override on the command line without editing anything
+make clean && make SYSTEM=Setonix
 ```
 
-Supported platform targets: `MacBook`, `MacPro`, `OzSTAR`, `Setonix`, `Naranjo`, `Magnus`.
+### Machine files
 
-On `MacBook` and `MacPro` the compiler defaults to Homebrew `gcc-15` (also under `mpicc`), because Apple clang does not accept `-fopenmp`. Set `CC` to use a different one. In `Config.mk`, keep comments off the `ENABLE_OPENMP` and `ENABLE_MPI` lines.
+Each machine has a file in `config/`, picked by `SYSTEM` (case is ignored). `SYSTEM` is set in `Config.mk` and defaults to `MacBook`.
+
+| File | Machine |
+|------|---------|
+| `config/macbook.mk` | Apple Silicon Mac, Homebrew in `/opt/homebrew` |
+| `config/macpro.mk` | Intel Mac, Homebrew in `/usr/local` |
+| `config/setonix.mk` | Setonix (Pawsey) |
+| `config/ozstar.mk` | OzSTAR |
+
+A machine file sets the include directory, library directory and link flags for libpng, HDF5 and libyaml (`PNG_*`, `HDF5_*`, `YAML_*`). It may also set `CC` or `MPICC`, or add to `CFLAGS`, `LDFLAGS` and `LDLIBS`. To add a machine, copy the closest file to `config/<name>.mk` and build with `make SYSTEM=<name>`. Machine files can also live elsewhere: `make CONFIG_DIR=/path/to/dir SYSTEM=<name>`.
+
+`Config.mk` holds the options that do not depend on the machine (image size, deposit mode, OpenMP and MPI). Keep comments off its `ENABLE_OPENMP` and `ENABLE_MPI` lines.
+
+The Mac files default the compiler to Homebrew `gcc-15` (also under `mpicc`), because Apple clang does not accept `-fopenmp`; set `CC` to use a different one. Run `make print-config` to see what will be used, and `make clean` after changing machine.
+
+### Running on Setonix
+
+`tools/setonix_layers.slurm` renders a snapshot with layers mode and colours it. Build on a login node first, then submit from the imbas directory:
+
+```bash
+module load hdf5/1.14.5-parallel-api-v112
+make clean && make SYSTEM=Setonix
+sbatch --export=ALL,SNAP=/path/to/snap_0125/snap_0125 tools/setonix_layers.slurm
+```
+
+The defaults suit a 512³ run. The comments at the top of the script give the settings for 2048³ and for zooming on one object. Layers mode runs as a single task, holds at most 2×10⁹ particles per type, and reads the whole snapshot for any view, so memory is set by the slab thickness and run time partly by disk speed.
 
 ### Compile-time options
 
@@ -407,6 +432,7 @@ The headers are split into focused modules to minimise recompilation when indivi
 | `tools/render_sequence.sh` | Renders interpolated animations across a list of snapshots; see `tools/README.md` |
 | `tools/snapshots.txt` | Example snapshot list for `render_sequence.sh` |
 | `tools/colour_layers.py` | Colours the grids written by layers mode, as density or density with a second quantity as hue; `--overlay` adds layers on top |
+| `tools/setonix_layers.slurm` | Slurm job that renders and colours a snapshot on Setonix |
 | `tools/render_flight.py` | Renders a layers-mode camera path in chunks, colours the frames in parallel and encodes the movie |
 | `tools/get_snap_dt.py` | Computes `snap_dt` for `-interp_frac` velocity extrapolation. It assumes the Gadget/Arepo velocity convention (stored = peculiar / sqrt(a)); SWIFT stores peculiar velocities, so check the units before using it with SWIFT |
 
