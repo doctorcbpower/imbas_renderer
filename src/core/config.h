@@ -12,7 +12,7 @@
  *
  * Every YAML key matches the equivalent CLI flag name (without '-').
  * Keys absent from the file are left at their current value.
- * Unknown keys print a warning and are ignored.
+ * Unknown keys and bad values are errors.
  *
  * Example YAML (see render.yaml for a fully-annotated template):
  *
@@ -36,8 +36,8 @@
  * load_yaml_config() — parse `path` and populate `args`.
  *
  * Returns  0 on success.
- * Returns -1 if the file cannot be opened or the YAML is malformed;
- *            a message is printed to stderr and args is left unchanged.
+ * Returns -1 if the file cannot be opened, the YAML is malformed or
+ *            any option is invalid; messages go to stderr.
  */
 int load_yaml_config(const char *path, cli_args_t *args);
 

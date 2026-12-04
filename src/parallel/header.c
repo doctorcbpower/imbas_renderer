@@ -21,8 +21,8 @@ int SnapFormat;
 void sim_info_alloc(struct sim_info *h, int num_types)
 {
     h->num_types = num_types;
-    h->npart     = (int    *)calloc(num_types, sizeof(int));
-    h->nall      = (int    *)calloc(num_types, sizeof(int));
+    h->npart     = (long long *)calloc(num_types, sizeof(long long));
+    h->nall      = (long long *)calloc(num_types, sizeof(long long));
     h->massarr   = (double *)calloc(num_types, sizeof(double));
 }
 

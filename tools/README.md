@@ -62,6 +62,9 @@ One snapshot root per line; `#` comments and blank lines are skipped:
 | `-m` | `--mode` | `hermite` | `hermite` / `catmull` / `catmull4` |
 | `-p` | `--prefix` | `frame` | Filename prefix (e.g. `frame` → `frame.0000.png`) |
 | `-j` | `--jobs` | `1` | Parallel imbas_renderer processes |
+| `-i` | `--interval` | all | Render only this interval (0-based), for job arrays |
+| `-f` | `--force` | off | Re-render intervals whose frames exist |
+| `-P` | `--probe-only` | off | Save the colour levels to `<outdir>/<prefix>.levels` and stop |
 | `-d` | `--dry-run` | off | Print commands only, write nothing |
 | `-v` | `--verbose` | off | Extra progress output |
 
@@ -99,6 +102,15 @@ interval i:  snap_prev = snaps[i]   snap_a = snaps[i+1]
 ```
 
 Needs at least **4** snapshots.  K = N_snaps − 3 intervals.
+
+---
+
+## Resuming and clusters
+
+A rerun skips intervals whose frames all exist and reuses the saved colour
+levels. After changing the view, colours or `--nframes`, use `--force` or a new
+output directory. Set `IMBAS_LAUNCHER="srun -n 1 -c 32"` to launch the renderer
+through Slurm. Job scripts for Setonix are in `scripts/setonix/`.
 
 ---
 

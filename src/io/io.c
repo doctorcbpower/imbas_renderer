@@ -9,10 +9,33 @@
 #endif
 
 #include "header.h"
+#include "filter.h"
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                              */
 /* ------------------------------------------------------------------ */
+
+/* Does root.0.hdf5 exist and belong to a snapshot of more than one file? */
+static int has_parts(const char *root)
+{
+    char path[1024];
+    snprintf(path, sizeof(path), "%s.0.hdf5", root);
+    FILE *fp = fopen(path, "r");
+    if (!fp) return 0;
+    fclose(fp);
+
+    int n = 1;
+    hid_t f = H5Fopen(path, H5F_ACC_RDONLY, H5P_DEFAULT);
+    if (f < 0) return 0;
+    if (H5Aexists_by_name(f, "Header", "NumFilesPerSnapshot", H5P_DEFAULT) > 0) {
+        hid_t a = H5Aopen_by_name(f, "Header", "NumFilesPerSnapshot",
+                                  H5P_DEFAULT, H5P_DEFAULT);
+        H5Aread(a, H5T_NATIVE_INT, &n);
+        H5Aclose(a);
+    }
+    H5Fclose(f);
+    return n > 1;
+}
 
 void check_input_filenames(char *filename, char *buffer, int isHDF5,
                             int *isDistributed)
@@ -30,6 +53,18 @@ void check_input_filenames(char *filename, char *buffer, int isHDF5,
         sprintf(filename, "%s", buffer);
     }
 
+    /* A split SWIFT snapshot also has a virtual root.hdf5 linking the parts.
+     * Read the parts themselves whenever they exist and say there are several. */
+    if (isHDF5 == 1 && has_parts(buffer)) {
+        sprintf(filename, "%s.0.hdf5", buffer);
+        *isDistributed = 1;
+        if (ThisTask == 0) {
+            fprintf(stdout, "Reading split snapshot: %s.N.hdf5\n", buffer);
+            fflush(stdout);
+        }
+        return;
+    }
+
     if ((infile = fopen(filename, "r")) == NULL) {
         if (isHDF5 == 1)
             sprintf(filename, "%s.0.hdf5", buffer);
@@ -37,14 +72,11 @@ void check_input_filenames(char *filename, char *buffer, int isHDF5,
             sprintf(filename, "%s.0", buffer);
 
         if ((infile = fopen(filename, "r")) == NULL) {
-            if (ThisTask == 0) {
-                fprintf(stdout, "Error: cannot find input file\n");
-                fflush(stdout);
-            }
+            fprintf(stderr, "Error: cannot find input file '%s'\n", buffer);
 #ifdef ENABLE_MPI
-            MPI_Finalize();
+            MPI_Abort(MPI_COMM_WORLD, 1);
 #endif
-            exit(0);
+            exit(1);
         } else {
             fclose(infile);
             *isDistributed = 1;
@@ -97,8 +129,7 @@ static int probe_num_types_hdf5(hid_t file_id)
 void read_hdf5_header(const char *filename, struct sim_info *header,
                        long long *NumPart)
 {
-    int i, j;
-    long long NumPartInFile = 0;
+    int i;
 
     hdf5_file      = H5Fopen(filename, H5F_ACC_RDONLY, H5P_DEFAULT);
     hdf5_headergrp = H5Gopen(hdf5_file, "/Header");
@@ -112,10 +143,10 @@ void read_hdf5_header(const char *filename, struct sim_info *header,
      * GADGET_MAX_TYPES-wide buffer to stay safe with legacy files,
      * then copy the relevant prefix into the dynamically-sized header.
      */
-    int tmp_npart[MAX_TYPE_PROBE] = {0};
+    unsigned long long tmp_npart[MAX_TYPE_PROBE] = {0};
 
     hdf5_attribute = H5Aopen_name(hdf5_headergrp, "NumPart_ThisFile");
-    /* Read as many ints as the attribute contains */
+    /* Read as many entries as the attribute contains */
     hid_t aspace = H5Aget_space(hdf5_attribute);
     hsize_t nelem;
     H5Sget_simple_extent_dims(aspace, &nelem, NULL);
@@ -123,16 +154,15 @@ void read_hdf5_header(const char *filename, struct sim_info *header,
     /* num_types from probe may differ from attribute length; use the
        attribute length as the authoritative type count */
     num_types = (int)nelem;
-    hdf5_status = H5Aread(hdf5_attribute, H5T_NATIVE_INT, tmp_npart);
+    hdf5_status = H5Aread(hdf5_attribute, H5T_NATIVE_ULLONG, tmp_npart);
     hdf5_status = H5Aclose(hdf5_attribute);
 
     sim_info_alloc(header, num_types);
 
     for (i = 0; i < num_types; i++) {
-        header->npart[i] = tmp_npart[i];
-        NumPartInFile    += tmp_npart[i];
+        header->npart[i] = (long long)tmp_npart[i];
         if (ThisTask == 0) {
-            fprintf(stdout, "Species %d : n_in_file %d\n", i, header->npart[i]);
+            fprintf(stdout, "Species %d : n_in_file %lld\n", i, header->npart[i]);
             fflush(stdout);
         }
     }
@@ -141,41 +171,24 @@ void read_hdf5_header(const char *filename, struct sim_info *header,
     hdf5_status = H5Aread(hdf5_attribute, H5T_NATIVE_INT, &(header->NumFiles));
     hdf5_status = H5Aclose(hdf5_attribute);
 
-    if (header->NumFiles > 1) {
-        hdf5_status = H5Gclose(hdf5_headergrp);
-        hdf5_status = H5Fclose(hdf5_file);
-
-        /* Sum NumPart across all sub-files */
-        for (i = 0; i < header->NumFiles; i++) {
-            hdf5_file      = H5Fopen(filename, H5F_ACC_RDONLY, H5P_DEFAULT);
-            hdf5_headergrp = H5Gopen(hdf5_file, "/Header");
-
-            hdf5_attribute = H5Aopen_name(hdf5_headergrp, "NumPart_ThisFile");
-            hdf5_status    = H5Aread(hdf5_attribute, H5T_NATIVE_INT, tmp_npart);
-            hdf5_status    = H5Aclose(hdf5_attribute);
-
-            for (j = 0; j < num_types; j++)
-                *NumPart += tmp_npart[j];
-
-            hdf5_status = H5Gclose(hdf5_headergrp);
-            hdf5_status = H5Fclose(hdf5_file);
-        }
-
-        hdf5_file      = H5Fopen(filename, H5F_ACC_RDONLY, H5P_DEFAULT);
-        hdf5_headergrp = H5Gopen(hdf5_file, "/Header");
-    } else {
-        *NumPart = NumPartInFile;
-    }
-
-    /* NumPart_Total length may differ from NumPart_ThisFile length in
-       some writers; use the same tmp buffer approach. */
-    unsigned int tmp_nall[MAX_TYPE_PROBE] = {0};
+    /* Snapshot totals: NumPart_Total holds the low 32 bits (or, from some
+       writers, the full count) and NumPart_Total_HighWord the rest */
+    unsigned long long low[MAX_TYPE_PROBE]  = {0};
+    unsigned long long high[MAX_TYPE_PROBE] = {0};
     hdf5_attribute = H5Aopen_name(hdf5_headergrp, "NumPart_Total");
-    hdf5_status    = H5Aread(hdf5_attribute, H5T_NATIVE_UINT, tmp_nall);
+    hdf5_status    = H5Aread(hdf5_attribute, H5T_NATIVE_ULLONG, low);
     hdf5_status    = H5Aclose(hdf5_attribute);
-    for (i = 0; i < num_types; i++)
-        header->nall[i] = (int)tmp_nall[i];
-
+    if (H5Aexists(hdf5_headergrp, "NumPart_Total_HighWord") > 0) {
+        hdf5_attribute = H5Aopen_name(hdf5_headergrp, "NumPart_Total_HighWord");
+        hdf5_status    = H5Aread(hdf5_attribute, H5T_NATIVE_ULLONG, high);
+        hdf5_status    = H5Aclose(hdf5_attribute);
+    }
+    for (i = 0; i < num_types; i++) {
+        unsigned long long n = low[i];
+        if (n <= 0xFFFFFFFFULL) n += high[i] << 32;
+        header->nall[i] = (long long)n;
+        *NumPart += header->nall[i];
+    }
     hdf5_attribute = H5Aopen_name(hdf5_headergrp, "Redshift");
     hdf5_status = H5Aread(hdf5_attribute, H5T_NATIVE_DOUBLE, &(header->redshift));
     hdf5_status = H5Aclose(hdf5_attribute);
@@ -268,7 +281,7 @@ void read_gadget_binary_header(const char *filename, struct sim_info *header,
 
         if (ThisTask == 0) {
             fprintf(stdout,
-                    "Species %d : n_in_file %d, n_in_snapshot %d\n",
+                    "Species %d : n_in_file %lld, n_in_snapshot %lld\n",
                     i, header->npart[i], header->nall[i]);
             fflush(stdout);
         }
@@ -341,6 +354,24 @@ static int read_ids(hid_t grp, hsize_t ntot, hsize_t start, hsize_t count,
     return (status < 0) ? -1 : 0;
 }
 
+/* Rows of /PartTypeN/Coordinates, or 0 if the file has no such particles */
+static hsize_t coordinate_rows(hid_t file, const char *groupname)
+{
+    if (H5Lexists(file, groupname, H5P_DEFAULT) <= 0) return 0;
+    hid_t g = H5Gopen(file, groupname);
+    hsize_t dims[2] = {0, 0};
+    if (H5Lexists(g, "Coordinates", H5P_DEFAULT) > 0) {
+        hid_t d = H5Dopen(g, "Coordinates");
+        hid_t sp = H5Dget_space(d);
+        if (H5Sget_simple_extent_ndims(sp) == 2)
+            H5Sget_simple_extent_dims(sp, dims, NULL);
+        H5Sclose(sp);
+        H5Dclose(d);
+    }
+    H5Gclose(g);
+    return dims[0];
+}
+
 /*
  * Append particles to the output arrays, starting at *NThisTask.
  *
@@ -360,9 +391,6 @@ int read_particles_from_hdf5(const char *temp, float *x, float *y, float *z,
     int i, nfile;
     char filename[1024], groupname[64];
 
-    /* Per-file npart: size up to MAX_TYPE_PROBE */
-    int tmp_npart[MAX_TYPE_PROBE];
-
     for (nfile = 0; nfile < NumFiles; nfile++) {
         if (NumFiles > 1)
             snprintf(filename, sizeof(filename), "%s.%d.hdf5", temp, nfile);
@@ -376,33 +404,16 @@ int read_particles_from_hdf5(const char *temp, float *x, float *y, float *z,
             return -1;
         }
 
-        /* Read NumPart_ThisFile to know how many particles of each type */
-        hdf5_headergrp = H5Gopen(hdf5_file, "/Header");
-        hdf5_attribute = H5Aopen_name(hdf5_headergrp, "NumPart_ThisFile");
-
-        hid_t aspace = H5Aget_space(hdf5_attribute);
-        hsize_t nelem;
-        H5Sget_simple_extent_dims(aspace, &nelem, NULL);
-        H5Sclose(aspace);
-
-        int num_types_in_file = (int)nelem;
-        memset(tmp_npart, 0, sizeof(tmp_npart));
-        hdf5_status = H5Aread(hdf5_attribute, H5T_NATIVE_INT, tmp_npart);
-        hdf5_status = H5Aclose(hdf5_attribute);
-        hdf5_status = H5Gclose(hdf5_headergrp);
-
-        /* Loop over every type slot reported by the header */
-        for (i = 0; i < num_types_in_file; i++) {
-            if (tmp_npart[i] <= 0) continue;
+        /* Loop over every type present in this file */
+        for (i = 0; i < MAX_TYPE_PROBE; i++) {
+            sprintf(groupname, "/PartType%d", i);
+            hsize_t ntot = coordinate_rows(hdf5_file, groupname);
+            if (ntot == 0) continue;
 
             long long base = *NThisTask;
-            hsize_t ntot   = (hsize_t)tmp_npart[i];
             hsize_t start  = split_tasks ? (ntot * ThisTask) / NTask : 0;
             hsize_t end    = split_tasks ? (ntot * (ThisTask + 1)) / NTask : ntot;
             hsize_t count  = end - start;
-
-            sprintf(groupname, "/PartType%d", i);
-            if (H5Lexists(hdf5_file, groupname, H5P_DEFAULT) <= 0) continue;
 
             hdf5_grp = H5Gopen(hdf5_file, groupname);
 
@@ -433,6 +444,148 @@ int read_particles_from_hdf5(const char *temp, float *x, float *y, float *z,
 
     fflush(stdout);
     return 0;
+}
+
+static int grow(void **p, size_t size)
+{
+    void *q = realloc(*p, size);
+    if (!q) return -1;
+    *p = q;
+    return 0;
+}
+
+/*
+ * Read this task's share of a snapshot a chunk at a time, keeping only the
+ * particles of the requested types inside the view (every `subsample`th of
+ * them), so memory scales with what is drawn rather than with the snapshot.
+ * Positions are shifted by vel_scale * velocity first when vel_scale != 0.
+ * The arrays are allocated here.  Returns 0 on success.
+ */
+#define CHUNK_ROWS (1ULL << 22)
+
+int read_hdf5_selected(const char *root, int NumFiles,
+                       const particle_filter_t *flt,
+                       float **x, float **y, float **z, int **ptype,
+                       long long *n_kept)
+{
+    long long n = 0, cap = 0, n_match = 0;
+    int status = -1;
+    int step = flt->subsample > 1 ? flt->subsample : 1;
+    hid_t file = -1, grp = -1;
+
+    float *cx = malloc(CHUNK_ROWS * sizeof(float));
+    float *cy = malloc(CHUNK_ROWS * sizeof(float));
+    float *cz = malloc(CHUNK_ROWS * sizeof(float));
+    int   *ct = malloc(CHUNK_ROWS * sizeof(int));
+    float *vx = NULL, *vy = NULL, *vz = NULL;
+    if (flt->vel_scale != 0.0f) {
+        vx = malloc(CHUNK_ROWS * sizeof(float));
+        vy = malloc(CHUNK_ROWS * sizeof(float));
+        vz = malloc(CHUNK_ROWS * sizeof(float));
+        if (!vx || !vy || !vz) goto nomem;
+    }
+    *x = *y = *z = NULL;
+    *ptype = NULL;
+    if (!cx || !cy || !cz || !ct) goto nomem;
+
+    for (int nfile = 0; nfile < NumFiles; nfile++) {
+        char filename[1024], groupname[64];
+        if (NumFiles > 1)
+            snprintf(filename, sizeof(filename), "%s.%d.hdf5", root, nfile);
+        else
+            snprintf(filename, sizeof(filename), "%s.hdf5", root);
+
+        file = H5Fopen(filename, H5F_ACC_RDONLY, H5P_DEFAULT);
+        if (file < 0) {
+            fprintf(stderr, "Error: cannot open '%s'\n", filename);
+            goto done;
+        }
+
+        for (int type = 0; type < (int)(sizeof(int) * 8); type++) {
+            if (flt->ptype_mask != -1 &&
+                !((unsigned)flt->ptype_mask & (1u << type))) continue;
+            sprintf(groupname, "/PartType%d", type);
+            hsize_t ntot = coordinate_rows(file, groupname);
+            if (ntot == 0) continue;
+
+            hsize_t start = (ntot * ThisTask) / NTask;
+            hsize_t end   = (ntot * (ThisTask + 1)) / NTask;
+            grp = H5Gopen(file, groupname);
+
+            for (hsize_t off = start; off < end; off += CHUNK_ROWS) {
+                hsize_t count = end - off < CHUNK_ROWS ? end - off : CHUNK_ROWS;
+                if (read_vector3(grp, "Coordinates", ntot, off, count, cx, cy, cz) ||
+                    (vx && read_vector3(grp, "Velocities", ntot, off, count,
+                                        vx, vy, vz))) {
+                    fprintf(stderr, "Error: failed to read %s in '%s'\n",
+                            groupname, filename);
+                    goto done;
+                }
+                for (hsize_t i = 0; i < count; i++) {
+                    ct[i] = type;
+                    if (vx) {
+                        cx[i] += flt->vel_scale * vx[i];
+                        cy[i] += flt->vel_scale * vy[i];
+                        cz[i] += flt->vel_scale * vz[i];
+                    }
+                }
+
+                long long m = filter_particles(cx, cy, cz, ct, (long long)count, flt);
+
+                for (long long i = 0; i < m; i++) {
+                    if (n_match++ % step) continue;
+                    if (n == cap) {
+                        cap = cap ? cap + cap / 2 : (long long)CHUNK_ROWS;
+                        if (grow((void **)x, cap * sizeof(float)) ||
+                            grow((void **)y, cap * sizeof(float)) ||
+                            grow((void **)z, cap * sizeof(float)) ||
+                            grow((void **)ptype, cap * sizeof(int)))
+                            goto nomem;
+                    }
+                    (*x)[n] = cx[i];
+                    (*y)[n] = cy[i];
+                    (*z)[n] = cz[i];
+                    (*ptype)[n] = ct[i];
+                    n++;
+                }
+            }
+            H5Gclose(grp);
+            grp = -1;
+        }
+        H5Fclose(file);
+        file = -1;
+
+        if (ThisTask == 0 && NumFiles > 1) {
+            printf("  file %d/%d read, %lld particles kept\n",
+                   nfile + 1, NumFiles, n);
+            fflush(stdout);
+        }
+    }
+
+    /* so that callers always get valid pointers */
+    if (cap == 0 &&
+        (grow((void **)x, sizeof(float)) || grow((void **)y, sizeof(float)) ||
+         grow((void **)z, sizeof(float)) || grow((void **)ptype, sizeof(int))))
+        goto nomem;
+
+    *n_kept = n;
+    status = 0;
+    goto done;
+
+nomem:
+    fprintf(stderr, "Error: task %d out of memory after keeping %lld particles."
+            " Use -subsample, a smaller -lbox or more memory.\n", ThisTask, n);
+done:
+    if (grp >= 0) H5Gclose(grp);
+    if (file >= 0) H5Fclose(file);
+    free(cx); free(cy); free(cz); free(ct);
+    free(vx); free(vy); free(vz);
+    if (status != 0) {
+        free(*x); free(*y); free(*z); free(*ptype);
+        *x = *y = *z = NULL;
+        *ptype = NULL;
+    }
+    return status;
 }
 
 /* ------------------------------------------------------------------ */
