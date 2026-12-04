@@ -2,13 +2,16 @@
 
 Imbas (n.) /'imbəs/ — Old Irish for "inspiration" - is a rendering engine for transforming raw astrophysical simulation data into high-fidelity visual maps. It reads particle snapshots in Gadget binary or HDF5 format (e.g. GADGET4, SWIFT, Arepo) and produces PNG images with full control over colourmap, opacity, density scaling, and SPH kernel smoothing. It supports single-frame renders, zoom sequences, and rotation animations, as well as interpolations between frames. It is parallelised with OpenMP and optionally MPI.
 
-![Projected dark matter density in a 50 Mpc/h box](images/cosmic_web_2048.jpg)
-
-*Dark matter in a 50 Mpc/h cosmological box simulated with SWIFT using 2048³ particles, coloured by projected density.*
-
-![Dark matter halo rendered with layers mode](images/halo_layers_composite.jpg)
-
-*Dark matter in a halo from a cosmological zoom simulation at z = 0, rendered with [layers mode](docs/layers.md). Brightness shows projected surface density and hue the local velocity dispersion, from blue (low) to red (high); the densest centre tends to white.*
+<table>
+<tr>
+<td width="50%"><a href="images/cosmic_web_2048.jpg"><img src="images/cosmic_web_2048.jpg" alt="Projected dark matter density in a 50 Mpc/h box" width="100%"></a></td>
+<td width="50%"><a href="images/halo_layers_composite.jpg"><img src="images/halo_layers_composite.jpg" alt="Dark matter halo rendered with layers mode" width="100%"></a></td>
+</tr>
+<tr>
+<td valign="top"><sub>Dark matter in a 50 Mpc/h cosmological box simulated with SWIFT using 2048³ particles, coloured by projected density. Click to enlarge.</sub></td>
+<td valign="top"><sub>Dark matter in a halo from a cosmological zoom simulation at z = 0, rendered with <a href="docs/layers.md">layers mode</a>. Brightness shows projected surface density and hue the local velocity dispersion, from blue (low) to red (high); the densest centre tends to white. Click to enlarge.</sub></td>
+</tr>
+</table>
 
 ---
 
