@@ -1,5 +1,7 @@
 #!/bin/bash
-# One render (a single image, rotation or zoom) on one node with OpenMP.
+# One render (a single image, rotation or zoom), on one node with OpenMP.
+# For an MPI build (build.sh ENABLE_MPI=1) add e.g.
+#   --ntasks=4 --cpus-per-task=32 --mem=230G
 #   sbatch --account=<project> scripts/setonix/render_image.sbatch my.yml [options]
 # Submit from the repository root, or set IMBAS_DIR.
 #SBATCH --job-name=imbas
@@ -17,4 +19,4 @@ export OMP_NUM_THREADS="$SLURM_CPUS_PER_TASK" OMP_PLACES=cores OMP_PROC_BIND=clo
 
 CONFIG="${1:?usage: render_image.sbatch config.yml [options]}"
 shift
-srun -n 1 -c "$SLURM_CPUS_PER_TASK" "$IMBAS_DIR/imbas_renderer" -config "$CONFIG" "$@"
+srun -n "$SLURM_NTASKS" -c "$SLURM_CPUS_PER_TASK" "$IMBAS_DIR/imbas_renderer" -config "$CONFIG" "$@"

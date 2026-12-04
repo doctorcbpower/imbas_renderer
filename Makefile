@@ -139,10 +139,18 @@ INCL := \
     -Isrc/layers \
     -Isrc/parallel
 
+# On the clusters the libpng and libyaml directories are often general-purpose
+# prefixes that also hold another mpi.h (e.g. Open MPI), which must not shadow
+# the one belonging to the compiler wrapper: search them last.
+LIB_I := -I
+ifneq ($(filter $(SYSTEM),Setonix OzSTAR),)
+    LIB_I := -idirafter
+endif
+
 ALL_INCL := $(INCL) \
     -I$(HDF5_INCL) \
-    -I$(PNG_INCL)  \
-    $(if $(YAML_INCL),-I$(YAML_INCL))
+    $(LIB_I)$(PNG_INCL) \
+    $(if $(YAML_INCL),$(LIB_I)$(YAML_INCL))
 
 # ---------------------------------------------------------------------------
 # Sources, objects, deps  (auto-discovered)
