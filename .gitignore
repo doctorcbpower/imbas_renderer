@@ -14,3 +14,4 @@ imbas_renderer
 build/
 *.params.yml
 *.levels
+!tools/*.ipynb

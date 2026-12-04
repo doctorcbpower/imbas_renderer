@@ -66,4 +66,6 @@ Gadget/Arepo and SWIFT snapshots are both read. Units, the scale factor and the 
 
 Limits: HDF5 only, one snapshot (no time interpolation), one MPI task (OpenMP is used). Stars are projected by mass: there are no photometric bands. `colour_layers.py` needs numpy, h5py and matplotlib.
 
+To tune colours interactively, use [tools/tune_colours.ipynb](../tools/tune_colours.ipynb). For movies on Setonix see [Running on Setonix](setonix.md#layers-movies).
+
 [Back to the main README](../README.md)

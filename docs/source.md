@@ -54,6 +54,8 @@ The headers are split into focused modules to minimise recompilation when indivi
 | `tools/snapshots.txt` | Example snapshot list for `render_sequence.sh` |
 | `tools/colour_layers.py` | Colours the grids written by layers mode, as density or density with a second quantity as hue; `--overlay` adds layers on top |
 | `tools/render_flight.py` | Renders a layers-mode camera path in chunks, colours the frames in parallel and encodes the movie |
+| `tools/make_camera.py` | Writes a looping rotate-and-zoom camera path |
+| `tools/tune_colours.ipynb` | Notebook with sliders for the colour limits of layers-mode grids |
 | `tools/get_snap_dt.py` | Computes `snap_dt` for `-interp_frac` velocity extrapolation. It assumes the Gadget/Arepo velocity convention (stored = peculiar / sqrt(a)); SWIFT stores peculiar velocities, so check the units before using it with SWIFT |
 
 [Back to the main README](../README.md)
